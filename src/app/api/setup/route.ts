@@ -1,36 +1,30 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase';
-import { adminAuth } from '@/app/lib/firebase-admin';
+import { actorFor, denied } from '@/app/api/actor';
 import * as admin from 'firebase-admin';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(request: Request) {
   try {
-    // 1. Verify Firebase Token[cite: 20]
-    const authHeader = request.headers.get('Authorization');
-    if (!authHeader?.startsWith('Bearer ')) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
-    const token = authHeader.split('Bearer ')[1];
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    const uid = decodedToken.uid;
-
-    if (!supabaseAdmin) {
-      throw new Error('Server Configuration Error: Admin client missing.');
-    }
-
-    // 2. Parse the incoming FormData (File + Role)[cite: 20]
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
+    if (actor.admin || !/^[\w-]+$/.test(uid)) return denied();
+    if (!supabaseAdmin) return denied(503);
     const formData = await request.formData();
-    const file = formData.get('image') as File;
-    const role = formData.get('role') as string;
-
-    if (!file) return NextResponse.json({ error: 'No image provided' }, { status: 400 });
+    const file = formData.get('image');
+    const { data: profile, error } = await supabaseAdmin.from('users')
+      .select('role').eq('_id', uid).maybeSingle();
+    const role = profile?.role;
+    if (error || !['user', 'reagent', 'hoadmin'].includes(role) ||
+        formData.getAll('role').some(value => value !== role)) return denied();
+    if (!(file instanceof File)) return Response.json({error:'Image required'}, {status:400});
 
     // 3. Upload Image to Firebase Storage (Replaces Supabase Storage)[cite: 20]
     const fileBuffer = await file.arrayBuffer();
     const buffer = Buffer.from(fileBuffer);
-    const fileExt = file.name.split('.').pop() || 'jpg';
+    const fileExt = file.name.split('.').pop()?.replace(/[^a-z0-9]/gi, '') || 'jpg';
     const fileName = `${uid}_${Date.now()}.${fileExt}`;
     const filePath = `profile_images/${fileName}`;
 
@@ -44,7 +38,7 @@ export async function POST(request: Request) {
 
     // Save directly to Firebase Storage bucket
     await fileRef.save(buffer, {
-      metadata: { contentType: file.type },
+      metadata: { contentType: file.type, metadata: { ownerUid: uid } },
     });
 
     // Generate the standard Firebase Storage download URL
@@ -54,7 +48,7 @@ export async function POST(request: Request) {
     const { error: userError } = await supabaseAdmin
       .from('users')
       .update({ photoUrl: downloadUrl, onboardingCompleted: true })
-      .or(`id.eq.${uid},_id.eq.${uid}`);
+      .eq('_id', uid).eq('role', role).select('_id').single();
 
     if (userError) throw userError;
 
@@ -63,7 +57,7 @@ export async function POST(request: Request) {
       await supabaseAdmin
         .from('agents')
         .update({ profileImageUrl: downloadUrl })
-        .or(`id.eq.${uid},_id.eq.${uid}`);
+        .eq('_id', uid);
 
     } else if (role === 'hoadmin') {
       // CRITICAL FIX: Query by hotelAdminId or ownerId, NOT matching hotel ID to user UID[cite: 20]
@@ -74,13 +68,13 @@ export async function POST(request: Request) {
         .single();
 
       if (hotelData) {
-        const currentImages = hotelData.images || [];
-        const targetHotelId = hotelData.id || hotelData._id;
+        const targetHotelId = hotelData._id;
+        const currentImages = Array.isArray(hotelData.images) ? hotelData.images : [];
         
         await supabaseAdmin
           .from('hotels')
           .update({ images: [downloadUrl, ...currentImages] })
-          .or(`id.eq.${targetHotelId},_id.eq.${targetHotelId}`);
+          .eq('_id', targetHotelId).or('hotelAdminId.eq.' + uid + ',ownerId.eq.' + uid);
       }
     }
 

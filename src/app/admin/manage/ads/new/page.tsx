@@ -1,11 +1,11 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { supabase } from "@/app/lib/supabase";
+import { useState } from "react";
+import { managementRequest, useManagement } from "../../useManagement";
 import { Copy, Check, ExternalLink, AlertCircle, Megaphone, Link as LinkIcon, Target, Smartphone, Sparkles } from "lucide-react";
 
 export default function NewAdPage() {
-  const [campaigns, setCampaigns] = useState<any[]>([]);
+  const { data: campaigns, error: campaignError } = useManagement<{id: string | number; name: string}[]>("campaigns");
   const [formData, setFormData] = useState({
     name: "",
     campaign_id: "",
@@ -22,32 +22,8 @@ export default function NewAdPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    async function loadCampaigns() {
-      const { data, error } = await supabase.from("campaigns").select("id, name");
-      
-      if (error) {
-        console.error("Failed to load campaigns:", error);
-        setErrorMsg("Could not load campaigns. Check your database connection.");
-        return;
-      }
-
-      if (data && data.length > 0) {
-        setCampaigns(data);
-        setFormData((prev) => ({ ...prev, campaign_id: data[0].id }));
-      }
-    }
-    loadCampaigns();
-  }, []);
-
-  const generateRandomCode = () => {
-    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let code = "";
-    for (let i = 0; i < 6; i++) {
-      code += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-    return code;
-  };
+  const campaignId = formData.campaign_id || String(campaigns?.[0]?.id ?? "");
+  if (!campaigns) return <p className="p-8" role="status">{campaignError || "Loading campaigns…"}</p>;
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -56,40 +32,26 @@ export default function NewAdPage() {
     setSuccessMsg(null);
     setGeneratedLink(null);
 
-    if (!formData.campaign_id) {
+    if (!campaignId) {
       setErrorMsg("No campaign selected. Please ensure a campaign exists in the database.");
       setLoading(false);
       return;
     }
 
     try {
-      const trackingCode = generateRandomCode();
-      const origin = typeof window !== "undefined" ? window.location.origin : "https://go.mydomain.com";
-
-      const { data, error } = await supabase
-        .from("ads")
-        .insert({
-          name: formData.name,
-          campaign_id: formData.campaign_id,
-          destination_url: formData.destination_url,
-          platform: formData.platform,
-          facebook_ad_id: formData.facebook_ad_id || null,
-          tracking_code: trackingCode,
-        })
-        .select()
-        .single();
-
-      if (error) throw error; 
-
+      const { tracking_code: trackingCode } = await managementRequest<{tracking_code: string}>("ads", {
+        method: "POST",
+        body: JSON.stringify({ ...formData, campaign_id: campaignId }),
+      });
+      const origin = window.location.origin;
       const trackingUrl = `${origin}/a/${trackingCode}`;
       
       setGeneratedCode(trackingCode);
       setGeneratedLink(trackingUrl);
       setSuccessMsg(`Successfully created tracking link for "${formData.name}"!`);
       
-    } catch (err: any) {
-      console.error("FULL TERMINAL ERROR:", err);
-      setErrorMsg(err.message || JSON.stringify(err) || "An unknown error occurred while creating the link.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Could not create tracking link.");
     } finally {
       setLoading(false);
     }
@@ -154,7 +116,7 @@ export default function NewAdPage() {
               <label className="text-sm font-semibold text-slate-700">Campaign</label>
               <select
                 className={inputStyles}
-                value={formData.campaign_id}
+                value={campaignId}
                 onChange={(e) => setFormData({ ...formData, campaign_id: e.target.value })}
               >
                 <option value="" disabled>Select a campaign...</option>

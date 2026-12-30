@@ -1,52 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { supabase } from "@/app/lib/supabase";
-import { Copy, Check, Search } from "lucide-react";
+import { Search } from "lucide-react";
+import { useState } from "react";
+import { useManagement } from "../useManagement";
 
 export default function AdsPerformancePage() {
-  const [ads, setAds] = useState<any[]>([]);
   const [searchTerm, setSearchTerm] = useState("");
-
-  const loadAdsData = async () => {
-    // 1. Fetch ads
-    const { data: adsList } = await supabase.from("ads").select("*").order("created_at", { ascending: false });
-    if (!adsList) return;
-
-    // 2. Aggregate metrics for each ad
-    const hydrated = await Promise.all(
-      adsList.map(async (ad) => {
-        const [{ count: visits }, { count: redirects }, { count: launches }, { count: signups }, { count: purchases }] =
-          await Promise.all([
-            supabase.from("visits").select("*", { count: "exact", head: true }).eq("ad_id", ad.id),
-            supabase.from("redirects").select("*", { count: "exact", head: true }).eq("ad_id", ad.id),
-            supabase.from("app_events").select("*", { count: "exact", head: true }).eq("ad_id", ad.id).eq("event_type", "first_launch"),
-            supabase.from("app_events").select("*", { count: "exact", head: true }).eq("ad_id", ad.id).eq("event_type", "signup"),
-            supabase.from("app_events").select("*", { count: "exact", head: true }).eq("ad_id", ad.id).eq("event_type", "purchase"),
-          ]);
-
-        const v = visits || 0;
-        const l = launches || 0;
-        const cvr = v > 0 ? ((l / v) * 100).toFixed(1) + "%" : "0.0%";
-
-        return {
-          ...ad,
-          visits: v,
-          redirects: redirects || 0,
-          launches: l,
-          signups: signups || 0,
-          purchases: purchases || 0,
-          cvr,
-        };
-      })
-    );
-
-    setAds(hydrated);
-  };
-
-  useEffect(() => {
-    loadAdsData();
-  }, []);
+  const { data: ads, error } = useManagement<{
+    id: string | number; name: string; tracking_code: string; visits: number;
+    redirects: number; launches: number; signups: number; purchases: number; cvr: string;
+  }[]>("ads");
+  if (!ads) return <p className="p-8" role="status">{error || "Loading ads…"}</p>;
 
   const filteredAds = ads.filter((ad) => ad.name.toLowerCase().includes(searchTerm.toLowerCase()) || ad.tracking_code.includes(searchTerm.toUpperCase()));
 

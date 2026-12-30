@@ -1,46 +1,8 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase';
-import { adminAuth } from '@/app/lib/firebase-admin';
-
+import { actorFor, denied } from '@/app/api/actor';
+import { record, isAgent } from '@/app/api/ownership';
 export const dynamic = 'force-dynamic';
-
-// =========================================================
-// SECURITY HELPER 1: VERIFY FIREBASE TOKEN
-// =========================================================
-async function getVerifiedUid(request: Request): Promise<string | null> {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  
-  try {
-    const token = authHeader.split('Bearer ')[1];
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    return decodedToken.uid;
-  } catch (error) {
-    console.error("Token verification failed:", error);
-    return null;
-  }
-}
-
-// =========================================================
-// SECURITY HELPER 2: STRICT DATABASE ROLE CHECK
-// =========================================================
-async function verifyAdminOrReagent(uid: string): Promise<boolean> {
-  // 🛡️ TS NULL CHECK
-  if (!supabaseAdmin) {
-    console.error('CRITICAL: Admin client missing.');
-    return false;
-  }
-
-  const { data: user, error } = await supabaseAdmin
-    .from('users')
-    .select('role')
-    .or(`id.eq.${uid},_id.eq.${uid}`) // Unified Schema
-    .maybeSingle(); // 🛡️ Prevent Crash
-    
-  if (error || !user) return false;
-  
-  return user.role === 'admin' || user.role === 'reagent';
-}
 
 // =========================================================
 // BULLETPROOF DATABASE FINDER (For Public GETs)
@@ -152,28 +114,23 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     }
 
-    const uid = await getVerifiedUid(request);
-    if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
-
-    const isAuthorized = await verifyAdminOrReagent(uid);
-    if (!isAuthorized) {
-      return NextResponse.json({ error: 'Forbidden: Requires admin or reagent role to update agent profiles.' }, { status: 403 });
-    }
-
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
+    if (!actor.admin && !await isAgent(uid)) return denied();
     const body = await request.json();
-    // Safely extract both potential ID formats to prevent undefined target errors
-    const { id, _id, ...updateData } = body; 
-    const targetId = id || _id;
+    const row = await record('agents', body.id || body._id);
+    if (!row?._id || (!actor.admin && row._id !== uid)) return denied();
+    const targetId = row._id;
+    const allowed = ['name','ownerName','agencyName','phone','whatsappNumber','email',
+      'city','bio','coverPhoto','profileImageUrl','specialties','languages','licenseNumber',
+      'professionalTitle','accountType','address','website','slug'];
+    const updateData = Object.fromEntries(Object.entries(body).filter(([key]) => allowed.includes(key)));
 
-    if (!targetId) {
-       return NextResponse.json({ error: 'Agent ID is required for updating.' }, { status: 400 });
-    }
-
-    // 1. Update the Agents Table securely bypassing RLS
     const { error: agentError } = await supabaseAdmin
       .from('agents')
       .update({ ...updateData, updatedAt: new Date().toISOString() })
-      .or(`id.eq.${targetId},_id.eq.${targetId}`);
+      .eq('_id', targetId);
 
     if (agentError) throw agentError;
 
@@ -187,7 +144,7 @@ export async function PATCH(request: Request) {
       const { error: userError } = await supabaseAdmin
         .from('users')
         .update(userUpdates)
-        .or(`id.eq.${targetId},_id.eq.${targetId}`); // Unified Schema
+        .eq('_id', targetId);
         
       if (userError) {
          console.error('Warning: Agent updated, but failed to sync with Users table:', userError);

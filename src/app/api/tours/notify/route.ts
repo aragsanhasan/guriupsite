@@ -1,57 +1,19 @@
 import { NextResponse, NextRequest } from 'next/server';
-import { adminAuth, adminMessaging } from '@/app/lib/firebase-admin'; // Removed adminDb
+import { actorFor, denied } from '@/app/api/actor';
+import { adminMessaging } from '@/app/lib/firebase-admin';
 import { supabaseAdmin } from '@/app/lib/supabase';
 
 export const dynamic = 'force-dynamic';
-
-// =========================================================
-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
-// =========================================================
-async function getVerifiedUid(request: NextRequest): Promise<string | null> {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  const token = authHeader.split('Bearer ')[1];
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    return decodedToken.uid;
-  } catch (e) {
-    return null;
-  }
-}
-
-// =========================================================
-// SECURITY HELPER: STRICT ROLE CHECK
-// =========================================================
-async function getUserRoleStrict(uid: string): Promise<string | null> {
-  if (!supabaseAdmin) return null;
-  const { data: user } = await supabaseAdmin
-    .from('users')
-    .select('role')
-    .or(`id.eq.${uid},_id.eq.${uid}`) // Unified ID Check
-    .maybeSingle();
-  return user?.role || null;
-}
 
 export async function POST(request: NextRequest) {
   try {
     if (!supabaseAdmin) {
       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     }
-
-    // ---------------------------------------------------------
-    // 1. INTRUSION PREVENTION: VERIFY TOKEN & ROLES
-    // ---------------------------------------------------------
-    const uid = await getVerifiedUid(request);
-    if (!uid) {
-      return NextResponse.json({ error: 'Unauthorized. Missing or invalid token.' }, { status: 401 });
-    }
-
-    const role = await getUserRoleStrict(uid);
-    const validRoles = ['sadmin', 'admin', 'badmin'];
-    
-    if (!role || !validRoles.includes(role.toLowerCase())) {
-      return NextResponse.json({ error: 'Forbidden. You do not have broadcast authority.' }, { status: 403 });
-    }
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
+    if (!actor.admin) return denied();
 
     // ---------------------------------------------------------
     // 2. VALIDATE PAYLOAD

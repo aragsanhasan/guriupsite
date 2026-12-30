@@ -1,0 +1,964 @@
+diff --git a/src/app/api/actor.ts b/src/app/api/actor.ts
+new file mode 100644
+index 0000000..240b87b
+--- /dev/null
++++ b/src/app/api/actor.ts
+@@ -0,0 +1,20 @@
++import { adminAuth } from '@/app/lib/firebase-admin';
++
++export async function actorFor(request: Request) {
++  const token = request.headers.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
++  if (!token) return null;
++  try {
++    const identity = await adminAuth.verifyIdToken(token, true);
++    const user = await adminAuth.getUser(identity.uid);
++    if (user.disabled) return null;
++    const claims = user.customClaims;
++    const admin = claims?.admin === true || claims?.role === 'admin' || claims?.role === 'sadmin';
++    return { uid: identity.uid, name: identity.name, admin, superAdmin: claims?.role === 'sadmin' };
++  } catch {
++    return null;
++  }
++}
++
++export function denied(status = 403) {
++  return Response.json({ error: status === 401 ? 'Sign in required.' : 'Forbidden.' }, { status });
++}
+diff --git a/src/app/api/ownership.ts b/src/app/api/ownership.ts
+new file mode 100644
+index 0000000..7c6cf7d
+--- /dev/null
++++ b/src/app/api/ownership.ts
+@@ -0,0 +1,26 @@
++import { supabaseAdmin as db } from '@/app/lib/supabase';
++
++// Use a single canonical row for both permission checks and subsequent writes.
++export async function record(table: 'property' | 'hotels' | 'tenants' | 'agents' | 'rooms' | 'physical_rooms', id: unknown) {
++  if (!db || typeof id !== 'string' || !id.trim()) return null;
++  const primary = await db.from(table).select('*').eq('_id', id).maybeSingle();
++  if (primary.error) return null;
++  if (primary.data) return primary.data;
++  const legacy = await db.from(table).select('*').eq('id', id).maybeSingle();
++  return legacy.error ? null : legacy.data;
++}
++
++export async function businessRole(uid: string): Promise<string | null> {
++  const result = await db?.from('users').select('role').eq('_id', uid).maybeSingle();
++  const role = result?.data?.role;
++  return role === 'reagent' || role === 'hoadmin' ? role : null;
++}
++
++export async function isAgent(uid: string) {
++  return await businessRole(uid) === 'reagent';
++}
++
++export async function hotelOwner(uid: string, hotelId: string) {
++  const hotel = await record('hotels', hotelId);
++  return hotel && (hotel.hotelAdminId === uid || hotel.ownerId === uid) && await businessRole(uid) === 'hoadmin';
++}
+diff --git a/src/app/api/admin/manage/guard.ts b/src/app/api/admin/manage/guard.ts
+index 1fd6266..0433710 100644
+--- a/src/app/api/admin/manage/guard.ts
++++ b/src/app/api/admin/manage/guard.ts
+@@ -1,4 +1,4 @@
+-import { adminAuth } from "@/app/lib/firebase-admin";
++import { actorFor } from '@/app/api/actor';
+ import { supabaseAdmin } from "@/app/lib/supabase";
+ 
+ type Database = NonNullable<typeof supabaseAdmin>;
+@@ -9,22 +9,10 @@ export function reply(body: unknown, status = 200) {
+ 
+ export function adminOnly(handler: (db: Database, request: Request) => Promise<Response>) {
+   return async (request: Request) => {
+-    const token = request.headers.get("authorization")?.match(/^Bearer (\S+)$/i)?.[1];
+-    if (!token) return reply({ error: "Sign in to continue." }, 401);
+-
+-    let uid: string;
+-    try {
+-      uid = (await adminAuth.verifyIdToken(token, true)).uid;
+-    } catch {
+-      return reply({ error: "Please sign in again." }, 401);
+-    }
+-
++    const actor = await actorFor(request);
++    if (!actor) return reply({ error: "Sign in to continue." }, 401);
++    if (!actor.admin) return reply({ error: "Administrator access required." }, 403);
+     try {
+-      // Read current Firebase Admin claims, never a client-editable profile or request role.
+-      const { customClaims: claims, disabled } = await adminAuth.getUser(uid);
+-      if (disabled || !(claims?.admin === true || claims?.role === "admin" || claims?.role === "sadmin")) {
+-        return reply({ error: "Administrator access required." }, 403);
+-      }
+       if (!supabaseAdmin) return reply({ error: "Reporting service unavailable." }, 503);
+       return await handler(supabaseAdmin, request);
+     } catch {
+diff --git a/src/app/api/admin/notify/route.ts b/src/app/api/admin/notify/route.ts
+index 16cbd0c..8e441ff 100644
+--- a/src/app/api/admin/notify/route.ts
++++ b/src/app/api/admin/notify/route.ts
+@@ -1,57 +1,19 @@
+ import { NextResponse, NextRequest } from 'next/server';
+-import { adminAuth, adminMessaging } from '@/app/lib/firebase-admin'; // Removed adminDb
++import { actorFor, denied } from '@/app/api/actor';
++import { adminMessaging } from '@/app/lib/firebase-admin';
+ import { supabaseAdmin } from '@/app/lib/supabase';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+-// =========================================================
+-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
+-// =========================================================
+-async function getVerifiedUid(request: NextRequest): Promise<string | null> {
+-  const authHeader = request.headers.get('Authorization');
+-  if (!authHeader?.startsWith('Bearer ')) return null;
+-  const token = authHeader.split('Bearer ')[1];
+-  try {
+-    const decodedToken = await adminAuth.verifyIdToken(token);
+-    return decodedToken.uid;
+-  } catch (e) {
+-    return null;
+-  }
+-}
+-
+-// =========================================================
+-// SECURITY HELPER: STRICT ROLE CHECK
+-// =========================================================
+-async function getUserRoleStrict(uid: string): Promise<string | null> {
+-  if (!supabaseAdmin) return null;
+-  const { data: user } = await supabaseAdmin
+-    .from('users')
+-    .select('role')
+-    .or(`id.eq.${uid},_id.eq.${uid}`) // Unified ID Check
+-    .maybeSingle();
+-  return user?.role || null;
+-}
+-
+ export async function POST(request: NextRequest) {
+   try {
+     if (!supabaseAdmin) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+-
+-    // ---------------------------------------------------------
+-    // 1. INTRUSION PREVENTION: VERIFY TOKEN & ROLES
+-    // ---------------------------------------------------------
+-    const uid = await getVerifiedUid(request);
+-    if (!uid) {
+-      return NextResponse.json({ error: 'Unauthorized. Missing or invalid token.' }, { status: 401 });
+-    }
+-
+-    const role = await getUserRoleStrict(uid);
+-    const validRoles = ['sadmin', 'admin', 'badmin'];
+-    
+-    if (!role || !validRoles.includes(role.toLowerCase())) {
+-      return NextResponse.json({ error: 'Forbidden. You do not have broadcast authority.' }, { status: 403 });
+-    }
++    const actor = await actorFor(request);
++    if (!actor) return denied(401);
++    const uid = actor.uid;
++    if (!actor.admin) return denied();
+ 
+     // ---------------------------------------------------------
+     // 2. VALIDATE PAYLOAD
+@@ -104,4 +66,4 @@ export async function POST(request: NextRequest) {
+       { status: 500 }
+     );
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/src/app/api/admin/route.ts b/src/app/api/admin/route.ts
+index cb3cd28..f071a82 100644
+--- a/src/app/api/admin/route.ts
++++ b/src/app/api/admin/route.ts
+@@ -1,37 +1,12 @@
+ import { NextResponse } from 'next/server';
+ import { supabaseAdmin } from '@/app/lib/supabase'; // 🛡️ TUNNEL FIX
+-import { adminAuth } from '../../lib/firebase-admin'; 
++import { actorFor } from '@/app/api/actor';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+-// --- SECURITY: SUPER ADMIN SECURE TOKEN CHECK ---
++// Preserve the stricter superadministrator scope for global account management.
+ async function checkSuperAdmin(request: Request) {
+-  const authHeader = request.headers.get('Authorization');
+-  
+-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+-    return false;
+-  }
+-
+-  const token = authHeader.split('Bearer ')[1];
+-
+-  try {
+-    const decodedToken = await adminAuth.verifyIdToken(token);
+-    const uid = decodedToken.uid;
+-
+-    if (!supabaseAdmin) return false;
+-
+-    // Check user role in Supabase 'users' table using Admin client
+-    const { data: user } = await supabaseAdmin
+-      .from('users')
+-      .select('role')
+-      .or(`id.eq.${uid},_id.eq.${uid}`) // Unified ID Check
+-      .maybeSingle();
+-    
+-    return user?.role === 'sadmin'; 
+-  } catch (e) {
+-    console.error("Auth validation failed:", e);
+-    return false;
+-  }
++  return (await actorFor(request))?.superAdmin === true;
+ }
+ 
+ // --- GET: FETCH RESOURCES WITH ADVANCED SEARCH & FILTER ---
+@@ -318,4 +293,4 @@ export async function DELETE(request: Request) {
+     console.error("Admin DELETE Error:", error);
+     return NextResponse.json({ error: error.message }, { status: 500 });
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/src/app/api/analytics/route.ts b/src/app/api/analytics/route.ts
+index c229b6e..d9af110 100644
+--- a/src/app/api/analytics/route.ts
++++ b/src/app/api/analytics/route.ts
+@@ -1,39 +1,23 @@
+ import { NextResponse } from 'next/server';
+ import { supabaseAdmin } from '@/app/lib/supabase'; // 🛡️ TUNNEL FIX
+-import { adminAuth } from '@/app/lib/firebase-admin';
++import { actorFor } from '@/app/api/actor';
+ import { format, subDays, parseISO } from 'date-fns';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+-// =========================================================
+-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
+-// =========================================================
+-async function getVerifiedUid(request: Request): Promise<string | null> {
+-  const authHeader = request.headers.get('Authorization');
+-  if (!authHeader?.startsWith('Bearer ')) return null;
+-  const token = authHeader.split('Bearer ')[1];
+-  try {
+-    const decodedToken = await adminAuth.verifyIdToken(token);
+-    return decodedToken.uid;
+-  } catch (e) {
+-    return null;
+-  }
+-}
+-
+ export async function GET(request: Request) {
+   if (!supabaseAdmin) {
+      return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+   }
+ 
+   // 1. 🛡️ INTRUSION PREVENTION: Verify Token
+-  const uid = await getVerifiedUid(request);
++  const actor = await actorFor(request);
++  const uid = actor?.uid;
+   if (!uid) {
+     return NextResponse.json({ error: 'Unauthorized. You must be logged in to view analytics.' }, { status: 401 });
+   }
+ 
+-  // Fetch the requester's role to allow system admins to view any dashboard
+-  const { data: userRoleData } = await supabaseAdmin.from('users').select('role').or(`id.eq.${uid},_id.eq.${uid}`).maybeSingle();
+-  const isAdmin = userRoleData?.role === 'admin' || userRoleData?.role === 'sadmin';
++  const isAdmin = actor.admin;
+ 
+   const { searchParams } = new URL(request.url);
+   const agentId = searchParams.get('agentId');
+diff --git a/src/app/api/hotels/route.ts b/src/app/api/hotels/route.ts
+index 74d3fbd..59cf843 100644
+--- a/src/app/api/hotels/route.ts
++++ b/src/app/api/hotels/route.ts
+@@ -1,40 +1,10 @@
+ import { NextResponse } from 'next/server';
+ import { supabaseAdmin } from '@/app/lib/supabase';
+-import { adminAuth } from '@/app/lib/firebase-admin';
++import { actorFor } from '@/app/api/actor';
++import { businessRole } from '@/app/api/ownership';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+-// =========================================================
+-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
+-// =========================================================
+-async function getVerifiedUid(request: Request): Promise<string | null> {
+-  const authHeader = request.headers.get('Authorization');
+-  if (!authHeader?.startsWith('Bearer ')) return null;
+-  const token = authHeader.split('Bearer ')[1];
+-  try {
+-    const decodedToken = await adminAuth.verifyIdToken(token);
+-    return decodedToken.uid;
+-  } catch (e) {
+-    return null;
+-  }
+-}
+-
+-// =========================================================
+-// SECURITY HELPER: STRICT ROLE CHECK
+-// =========================================================
+-async function getUserRoleStrict(uid: string): Promise<string | null> {
+-  // 🛡️ TS NULL CHECK
+-  if (!supabaseAdmin) return null;
+-  
+-  const { data: user } = await supabaseAdmin
+-    .from('users')
+-    .select('role')
+-    .or(`uid.eq.${uid},_id.eq.${uid}`) // 👈 FIXED: Replaced 'id' with 'uid'
+-    .maybeSingle(); 
+-    
+-  return user?.role || null;
+-}
+-
+ // =========================================================
+ // BUSINESS LOGIC HELPERS
+ // =========================================================
+@@ -292,10 +262,11 @@ export async function POST(request: Request) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized. Invalid Token.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') {
+       return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
+     }
+@@ -345,10 +316,11 @@ export async function PATCH(request: Request) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized. Invalid Token.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') {
+       return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
+     }
+@@ -396,10 +368,11 @@ export async function DELETE(request: Request) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized. Invalid Token.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') {
+       return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
+     }
+diff --git a/src/app/api/menu/route.ts b/src/app/api/menu/route.ts
+index fb17e47..f74fe50 100644
+--- a/src/app/api/menu/route.ts
++++ b/src/app/api/menu/route.ts
+@@ -1,31 +1,10 @@
+ import { NextResponse } from 'next/server';
+ import { supabaseAdmin } from '@/app/lib/supabase';
+-import { adminAuth } from '@/app/lib/firebase-admin';
++import { actorFor } from '@/app/api/actor';
++import { businessRole } from '@/app/api/ownership';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+-async function getVerifiedUid(request: Request): Promise<string | null> {
+-  const authHeader = request.headers.get('Authorization');
+-  if (!authHeader?.startsWith('Bearer ')) return null;
+-  const token = authHeader.split('Bearer ')[1];
+-  try {
+-    const decodedToken = await adminAuth.verifyIdToken(token);
+-    return decodedToken.uid;
+-  } catch (e) {
+-    return null;
+-  }
+-}
+-
+-async function getUserRoleStrict(uid: string): Promise<string | null> {
+-  if (!supabaseAdmin) return null;
+-  const { data: user } = await supabaseAdmin
+-    .from('users')
+-    .select('role')
+-    .or(`id.eq.${uid},_id.eq.${uid}`)
+-    .maybeSingle();
+-  return user?.role || null;
+-}
+-
+ async function verifyHotelOwnership(hotelId: string, uid: string, role: string | null): Promise<boolean> {
+   if (role === 'admin') return true; 
+   if (!supabaseAdmin) return false;
+@@ -117,10 +96,11 @@ export async function POST(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Admin client missing.' }, { status: 500 });
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
+ 
+     const payload = await request.json();
+@@ -184,10 +164,11 @@ export async function PATCH(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Admin client missing.' }, { status: 500 });
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
+ 
+     const body = await request.json();
+@@ -236,10 +217,11 @@ export async function DELETE(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Admin client missing.' }, { status: 500 });
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
+ 
+     const { searchParams } = new URL(request.url);
+diff --git a/src/app/api/physical-rooms/route.ts b/src/app/api/physical-rooms/route.ts
+index 2d86d63..ac80725 100644
+--- a/src/app/api/physical-rooms/route.ts
++++ b/src/app/api/physical-rooms/route.ts
+@@ -1,39 +1,10 @@
+ import { NextResponse } from 'next/server';
+ import { supabaseAdmin } from '@/app/lib/supabase';
+-import { adminAuth } from '@/app/lib/firebase-admin';
++import { actorFor } from '@/app/api/actor';
++import { businessRole } from '@/app/api/ownership';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+-// =========================================================
+-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
+-// =========================================================
+-async function getVerifiedUid(request: Request): Promise<string | null> {
+-  const authHeader = request.headers.get('Authorization');
+-  if (!authHeader?.startsWith('Bearer ')) return null;
+-  const token = authHeader.split('Bearer ')[1];
+-  try {
+-    const decodedToken = await adminAuth.verifyIdToken(token);
+-    return decodedToken.uid;
+-  } catch (e) {
+-    return null;
+-  }
+-}
+-
+-// =========================================================
+-// SECURITY HELPER: STRICT ROLE CHECK
+-// =========================================================
+-async function getUserRoleStrict(uid: string): Promise<string | null> {
+-  if (!supabaseAdmin) return null;
+-  
+-  const { data: user } = await supabaseAdmin
+-    .from('users')
+-    .select('role')
+-    .or(`id.eq.${uid},_id.eq.${uid}`) 
+-    .maybeSingle(); 
+-    
+-  return user?.role || null;
+-}
+-
+ // =========================================================
+ // GET: FETCH PHYSICAL ROOMS
+ // =========================================================
+@@ -88,10 +59,11 @@ export async function POST(request: Request) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized. Invalid Token.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') {
+       return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
+     }
+@@ -150,10 +122,11 @@ export async function PATCH(request: Request) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized. Invalid Token.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') {
+       return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
+     }
+@@ -206,10 +179,11 @@ export async function DELETE(request: Request) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized. Invalid Token.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') {
+       return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
+     }
+diff --git a/src/app/api/properties/route.ts b/src/app/api/properties/route.ts
+index 1a0c10e..6195884 100644
+--- a/src/app/api/properties/route.ts
++++ b/src/app/api/properties/route.ts
+@@ -1,39 +1,10 @@
+ import { NextResponse } from 'next/server';
+ import { supabaseAdmin } from '@/app/lib/supabase';
+-import { adminAuth } from '@/app/lib/firebase-admin';
++import { actorFor } from '@/app/api/actor';
++import { businessRole } from '@/app/api/ownership';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+-// =========================================================
+-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
+-// =========================================================
+-async function getVerifiedUid(request: Request): Promise<string | null> {
+-  const authHeader = request.headers.get('Authorization');
+-  if (!authHeader?.startsWith('Bearer ')) return null;
+-  const token = authHeader.split('Bearer ')[1];
+-  try {
+-    const decodedToken = await adminAuth.verifyIdToken(token);
+-    return decodedToken.uid;
+-  } catch (e) {
+-    return null;
+-  }
+-}
+-
+-// =========================================================
+-// SECURITY HELPER: STRICT ROLE CHECK
+-// =========================================================
+-async function getUserRoleStrict(uid: string): Promise<string | null> {
+-  if (!supabaseAdmin) return null;
+-  
+-  const { data: user } = await supabaseAdmin
+-    .from('users')
+-    .select('role')
+-    .or(`uid.eq.${uid},_id.eq.${uid}`) // Safe from UUID crashes
+-    .maybeSingle(); 
+-    
+-  return user?.role || null;
+-}
+-
+ function isPaidTier(plan: string): boolean {
+   const tier = (plan || 'free').toLowerCase().trim();
+   return ['pro', 'premium', 'agent_pro', 'agentpro', 'admin', 'sadmin'].includes(tier);
+@@ -65,7 +36,8 @@ export async function GET(request: Request) {
+     const amenitiesParam = searchParams.get('amenities'); 
+     const requestAgentId = searchParams.get('agentId'); 
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+ 
+     // 1. SINGLE PROPERTY FETCH
+     if (id) {
+@@ -242,10 +214,11 @@ export async function POST(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'sadmin' && role !== 'reagent') {
+       return NextResponse.json({ error: 'Forbidden. Only Admins and Agents can post properties.' }, { status: 403 });
+     }
+@@ -311,7 +284,8 @@ export async function PATCH(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) {
+       return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+     }
+@@ -336,7 +310,7 @@ export async function PATCH(request: Request) {
+       return NextResponse.json({ error: 'Property ID is required' }, { status: 400 });
+     }
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     const isAdmin = role === 'admin' || role === 'sadmin';
+ 
+     const { data: checkData, error: checkError } = await supabaseAdmin
+@@ -399,7 +373,8 @@ export async function DELETE(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) {
+       return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+     }
+@@ -411,7 +386,7 @@ export async function DELETE(request: Request) {
+       return NextResponse.json({ error: 'Property ID is required' }, { status: 400 });
+     }
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     const isAdmin = role === 'admin' || role === 'sadmin';
+ 
+     const { data: checkData, error: checkError } = await supabaseAdmin
+diff --git a/src/app/api/restaurants/route.ts b/src/app/api/restaurants/route.ts
+index 0f4d32d..dd53458 100644
+--- a/src/app/api/restaurants/route.ts
++++ b/src/app/api/restaurants/route.ts
+@@ -2,32 +2,11 @@
+ 
+ import { NextResponse } from 'next/server';
+ import { supabaseAdmin } from '@/app/lib/supabase';
+-import { adminAuth } from '@/app/lib/firebase-admin';
++import { actorFor } from '@/app/api/actor';
++import { businessRole } from '@/app/api/ownership';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+-async function getVerifiedUid(request: Request): Promise<string | null> {
+-  const authHeader = request.headers.get('Authorization');
+-  if (!authHeader?.startsWith('Bearer ')) return null;
+-  const token = authHeader.split('Bearer ')[1];
+-  try {
+-    const decodedToken = await adminAuth.verifyIdToken(token);
+-    return decodedToken.uid;
+-  } catch (e) {
+-    return null;
+-  }
+-}
+-
+-async function getUserRoleStrict(uid: string): Promise<string | null> {
+-  if (!supabaseAdmin) return null;
+-  const { data: user } = await supabaseAdmin
+-    .from('users')
+-    .select('role')
+-    .or(`id.eq.${uid},_id.eq.${uid}`)
+-    .maybeSingle();
+-  return user?.role || null;
+-}
+-
+ async function verifyHotelOwnership(hotelId: string, uid: string, role: string | null): Promise<boolean> {
+   if (role === 'admin') return true; 
+   if (!supabaseAdmin) return false;
+@@ -119,10 +98,11 @@ export async function POST(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Admin client missing.' }, { status: 500 });
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
+ 
+     const payload = await request.json();
+@@ -186,10 +166,11 @@ export async function PATCH(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Admin client missing.' }, { status: 500 });
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
+ 
+     const body = await request.json();
+@@ -237,10 +218,11 @@ export async function DELETE(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Admin client missing.' }, { status: 500 });
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
+ 
+     const { searchParams } = new URL(request.url);
+diff --git a/src/app/api/rooms/route.ts b/src/app/api/rooms/route.ts
+index f483b3f..f13a330 100644
+--- a/src/app/api/rooms/route.ts
++++ b/src/app/api/rooms/route.ts
+@@ -1,40 +1,10 @@
+ import { NextResponse } from 'next/server';
+ import { supabaseAdmin } from '@/app/lib/supabase';
+-import { adminAuth } from '@/app/lib/firebase-admin';
++import { actorFor } from '@/app/api/actor';
++import { businessRole } from '@/app/api/ownership';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+-// =========================================================
+-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
+-// =========================================================
+-async function getVerifiedUid(request: Request): Promise<string | null> {
+-  const authHeader = request.headers.get('Authorization');
+-  if (!authHeader?.startsWith('Bearer ')) return null;
+-  const token = authHeader.split('Bearer ')[1];
+-  try {
+-    const decodedToken = await adminAuth.verifyIdToken(token);
+-    return decodedToken.uid;
+-  } catch (e) {
+-    return null;
+-  }
+-}
+-
+-// =========================================================
+-// SECURITY HELPER: STRICT ROLE CHECK
+-// =========================================================
+-async function getUserRoleStrict(uid: string): Promise<string | null> {
+-  // 🛡️ TS NULL CHECK
+-  if (!supabaseAdmin) return null;
+-  
+-  const { data: user } = await supabaseAdmin
+-    .from('users')
+-    .select('role')
+-    .or(`uid.eq.${uid},_id.eq.${uid}`) // 👈 FIXED: Replaced 'id' to prevent PostgreSQL cast crashes
+-    .maybeSingle(); 
+-    
+-  return user?.role || null;
+-}
+-
+ // =========================================================
+ // GET: FETCH ROOMS (Public View)
+ // =========================================================
+@@ -92,10 +62,11 @@ export async function POST(request: Request) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized. Invalid Token.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') {
+       return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
+     }
+@@ -147,10 +118,11 @@ export async function PATCH(request: Request) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized. Invalid Token.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') {
+       return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
+     }
+@@ -207,10 +179,11 @@ export async function DELETE(request: Request) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+ 
+-    const uid = await getVerifiedUid(request);
++    const actor = await actorFor(request);
++    const uid = actor?.uid;
+     if (!uid) return NextResponse.json({ error: 'Unauthorized. Invalid Token.' }, { status: 401 });
+ 
+-    const role = await getUserRoleStrict(uid);
++    const role = actor.admin ? 'admin' : await businessRole(uid);
+     if (role !== 'admin' && role !== 'hoadmin') {
+       return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
+     }
+diff --git a/src/app/api/tours/notify/route.ts b/src/app/api/tours/notify/route.ts
+index 16cbd0c..8e441ff 100644
+--- a/src/app/api/tours/notify/route.ts
++++ b/src/app/api/tours/notify/route.ts
+@@ -1,57 +1,19 @@
+ import { NextResponse, NextRequest } from 'next/server';
+-import { adminAuth, adminMessaging } from '@/app/lib/firebase-admin'; // Removed adminDb
++import { actorFor, denied } from '@/app/api/actor';
++import { adminMessaging } from '@/app/lib/firebase-admin';
+ import { supabaseAdmin } from '@/app/lib/supabase';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+-// =========================================================
+-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
+-// =========================================================
+-async function getVerifiedUid(request: NextRequest): Promise<string | null> {
+-  const authHeader = request.headers.get('Authorization');
+-  if (!authHeader?.startsWith('Bearer ')) return null;
+-  const token = authHeader.split('Bearer ')[1];
+-  try {
+-    const decodedToken = await adminAuth.verifyIdToken(token);
+-    return decodedToken.uid;
+-  } catch (e) {
+-    return null;
+-  }
+-}
+-
+-// =========================================================
+-// SECURITY HELPER: STRICT ROLE CHECK
+-// =========================================================
+-async function getUserRoleStrict(uid: string): Promise<string | null> {
+-  if (!supabaseAdmin) return null;
+-  const { data: user } = await supabaseAdmin
+-    .from('users')
+-    .select('role')
+-    .or(`id.eq.${uid},_id.eq.${uid}`) // Unified ID Check
+-    .maybeSingle();
+-  return user?.role || null;
+-}
+-
+ export async function POST(request: NextRequest) {
+   try {
+     if (!supabaseAdmin) {
+       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+     }
+-
+-    // ---------------------------------------------------------
+-    // 1. INTRUSION PREVENTION: VERIFY TOKEN & ROLES
+-    // ---------------------------------------------------------
+-    const uid = await getVerifiedUid(request);
+-    if (!uid) {
+-      return NextResponse.json({ error: 'Unauthorized. Missing or invalid token.' }, { status: 401 });
+-    }
+-
+-    const role = await getUserRoleStrict(uid);
+-    const validRoles = ['sadmin', 'admin', 'badmin'];
+-    
+-    if (!role || !validRoles.includes(role.toLowerCase())) {
+-      return NextResponse.json({ error: 'Forbidden. You do not have broadcast authority.' }, { status: 403 });
+-    }
++    const actor = await actorFor(request);
++    if (!actor) return denied(401);
++    const uid = actor.uid;
++    if (!actor.admin) return denied();
+ 
+     // ---------------------------------------------------------
+     // 2. VALIDATE PAYLOAD
+@@ -104,4 +66,4 @@ export async function POST(request: NextRequest) {
+       { status: 500 }
+     );
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/src/app/api/users/route.ts b/src/app/api/users/route.ts
+index f943ea4..b1ca9af 100644
+--- a/src/app/api/users/route.ts
++++ b/src/app/api/users/route.ts
+@@ -1,27 +1,13 @@
+ import { NextResponse } from 'next/server';
+ import { supabaseAdmin } from '@/app/lib/supabase';
+-import { adminAuth } from '@/app/lib/firebase-admin';
+-
+-// Helper function to verify the Firebase ID Token
+-async function verifyRequest(request: Request) {
+-  const authHeader = request.headers.get('Authorization');
+-  if (!authHeader?.startsWith('Bearer ')) return null;
+-  
+-  try {
+-    const token = authHeader.split('Bearer ')[1];
+-    return await adminAuth.verifyIdToken(token);
+-  } catch (error) {
+-    console.error("Token verification failed:", error);
+-    return null;
+-  }
+-}
++import { actorFor } from '@/app/api/actor';
+ 
+ // GET /api/users?uid=XYZ
+ export async function GET(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+ 
+-    const decodedToken = await verifyRequest(request);
++    const decodedToken = await actorFor(request);
+     if (!decodedToken) return NextResponse.json({ error: 'Unauthorized request.' }, { status: 401 });
+ 
+     const { searchParams } = new URL(request.url);
+@@ -29,20 +15,9 @@ export async function GET(request: Request) {
+ 
+     if (!uid) return NextResponse.json({ error: 'UID required' }, { status: 400 });
+ 
+-    // 🛡️ TUNNEL FIX: Use supabaseAdmin to bypass RLS
+-    const { data: user, error } = await supabaseAdmin
+-      .from('users')
+-      .select('*')
+-      .eq('id', uid)
+-      .maybeSingle();
+-
+-    if (error || !user) {
+-      // Fallback to legacy _id if needed
+-      const { data: altUser } = await supabaseAdmin.from('users').select('*').eq('_id', uid).maybeSingle();
+-      if (!altUser) return NextResponse.json({ error: 'User not found' }, { status: 404 });
+-      return NextResponse.json({ user: altUser }, { status: 200 });
+-    }
+-    
++    if (uid !== decodedToken.uid && !decodedToken.admin) return Response.json({error:'Forbidden'}, {status:403});
++    const { data: user, error } = await supabaseAdmin.from('users').select('*').eq('_id', uid).maybeSingle();
++    if (error || !user) return Response.json({error:'User not found'}, {status:404});
+     return NextResponse.json({ user }, { status: 200 });
+   } catch (error: any) {
+     return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
+@@ -54,15 +29,13 @@ export async function PATCH(request: Request) {
+   try {
+     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
+ 
+-    const decodedToken = await verifyRequest(request);
++    const decodedToken = await actorFor(request);
+     if (!decodedToken) return NextResponse.json({ error: 'Unauthorized request.' }, { status: 401 });
+ 
+     const { uid, name, phone, favorites, isBanned } = await request.json();
+     if (!uid) return NextResponse.json({ error: 'UID required' }, { status: 400 });
+ 
+-    // Verify user role in Supabase for authorization checks
+-    const { data: requester } = await supabaseAdmin.from('users').select('role').eq('id', decodedToken.uid).single();
+-    const isAdmin = requester?.role === 'admin' || requester?.role === 'sadmin';
++    const isAdmin = decodedToken.admin;
+ 
+     if (decodedToken.uid !== uid && !isAdmin) {
+       return NextResponse.json({ error: 'Forbidden: You cannot modify another user.' }, { status: 403 });
+@@ -87,7 +60,7 @@ export async function PATCH(request: Request) {
+     const { error } = await supabaseAdmin
+       .from('users')
+       .update(updateData)
+-      .eq('id', uid);
++      .eq('_id', uid);
+ 
+     if (error) throw error;
+     return NextResponse.json({ success: true, message: 'User updated successfully' }, { status: 200 });

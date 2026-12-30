@@ -1,27 +1,13 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase';
-import { adminAuth } from '@/app/lib/firebase-admin';
-
-// Helper function to verify the Firebase ID Token
-async function verifyRequest(request: Request) {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  
-  try {
-    const token = authHeader.split('Bearer ')[1];
-    return await adminAuth.verifyIdToken(token);
-  } catch (error) {
-    console.error("Token verification failed:", error);
-    return null;
-  }
-}
+import { actorFor } from '@/app/api/actor';
 
 // GET /api/users?uid=XYZ
 export async function GET(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
 
-    const decodedToken = await verifyRequest(request);
+    const decodedToken = await actorFor(request);
     if (!decodedToken) return NextResponse.json({ error: 'Unauthorized request.' }, { status: 401 });
 
     const { searchParams } = new URL(request.url);
@@ -29,20 +15,9 @@ export async function GET(request: Request) {
 
     if (!uid) return NextResponse.json({ error: 'UID required' }, { status: 400 });
 
-    // 🛡️ TUNNEL FIX: Use supabaseAdmin to bypass RLS
-    const { data: user, error } = await supabaseAdmin
-      .from('users')
-      .select('*')
-      .eq('id', uid)
-      .maybeSingle();
-
-    if (error || !user) {
-      // Fallback to legacy _id if needed
-      const { data: altUser } = await supabaseAdmin.from('users').select('*').eq('_id', uid).maybeSingle();
-      if (!altUser) return NextResponse.json({ error: 'User not found' }, { status: 404 });
-      return NextResponse.json({ user: altUser }, { status: 200 });
-    }
-    
+    if (uid !== decodedToken.uid && !decodedToken.admin) return Response.json({error:'Forbidden'}, {status:403});
+    const { data: user, error } = await supabaseAdmin.from('users').select('*').eq('_id', uid).maybeSingle();
+    if (error || !user) return Response.json({error:'User not found'}, {status:404});
     return NextResponse.json({ user }, { status: 200 });
   } catch (error: any) {
     return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
@@ -54,15 +29,13 @@ export async function PATCH(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
 
-    const decodedToken = await verifyRequest(request);
+    const decodedToken = await actorFor(request);
     if (!decodedToken) return NextResponse.json({ error: 'Unauthorized request.' }, { status: 401 });
 
     const { uid, name, phone, favorites, isBanned } = await request.json();
     if (!uid) return NextResponse.json({ error: 'UID required' }, { status: 400 });
 
-    // Verify user role in Supabase for authorization checks
-    const { data: requester } = await supabaseAdmin.from('users').select('role').eq('id', decodedToken.uid).single();
-    const isAdmin = requester?.role === 'admin' || requester?.role === 'sadmin';
+    const isAdmin = decodedToken.admin;
 
     if (decodedToken.uid !== uid && !isAdmin) {
       return NextResponse.json({ error: 'Forbidden: You cannot modify another user.' }, { status: 403 });
@@ -87,7 +60,7 @@ export async function PATCH(request: Request) {
     const { error } = await supabaseAdmin
       .from('users')
       .update(updateData)
-      .eq('id', uid);
+      .eq('_id', uid);
 
     if (error) throw error;
     return NextResponse.json({ success: true, message: 'User updated successfully' }, { status: 200 });

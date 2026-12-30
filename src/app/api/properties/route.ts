@@ -1,38 +1,9 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase';
-import { adminAuth } from '@/app/lib/firebase-admin';
+import { actorFor } from '@/app/api/actor';
+import { businessRole } from '@/app/api/ownership';
 
 export const dynamic = 'force-dynamic';
-
-// =========================================================
-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
-// =========================================================
-async function getVerifiedUid(request: Request): Promise<string | null> {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  const token = authHeader.split('Bearer ')[1];
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    return decodedToken.uid;
-  } catch (e) {
-    return null;
-  }
-}
-
-// =========================================================
-// SECURITY HELPER: STRICT ROLE CHECK
-// =========================================================
-async function getUserRoleStrict(uid: string): Promise<string | null> {
-  if (!supabaseAdmin) return null;
-  
-  const { data: user } = await supabaseAdmin
-    .from('users')
-    .select('role')
-    .or(`uid.eq.${uid},_id.eq.${uid}`) // Safe from UUID crashes
-    .maybeSingle(); 
-    
-  return user?.role || null;
-}
 
 function isPaidTier(plan: string): boolean {
   const tier = (plan || 'free').toLowerCase().trim();
@@ -65,7 +36,8 @@ export async function GET(request: Request) {
     const amenitiesParam = searchParams.get('amenities'); 
     const requestAgentId = searchParams.get('agentId'); 
 
-    const uid = await getVerifiedUid(request);
+    const actor = await actorFor(request);
+    const uid = actor?.uid;
 
     // 1. SINGLE PROPERTY FETCH
     if (id) {
@@ -242,10 +214,11 @@ export async function POST(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
 
-    const uid = await getVerifiedUid(request);
+    const actor = await actorFor(request);
+    const uid = actor?.uid;
     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
 
-    const role = await getUserRoleStrict(uid);
+    const role = actor.admin ? 'admin' : await businessRole(uid);
     if (role !== 'admin' && role !== 'sadmin' && role !== 'reagent') {
       return NextResponse.json({ error: 'Forbidden. Only Admins and Agents can post properties.' }, { status: 403 });
     }
@@ -311,7 +284,8 @@ export async function PATCH(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
 
-    const uid = await getVerifiedUid(request);
+    const actor = await actorFor(request);
+    const uid = actor?.uid;
     if (!uid) {
       return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
     }
@@ -336,7 +310,7 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: 'Property ID is required' }, { status: 400 });
     }
 
-    const role = await getUserRoleStrict(uid);
+    const role = actor.admin ? 'admin' : await businessRole(uid);
     const isAdmin = role === 'admin' || role === 'sadmin';
 
     const { data: checkData, error: checkError } = await supabaseAdmin
@@ -399,7 +373,8 @@ export async function DELETE(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
 
-    const uid = await getVerifiedUid(request);
+    const actor = await actorFor(request);
+    const uid = actor?.uid;
     if (!uid) {
       return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
     }
@@ -411,7 +386,7 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ error: 'Property ID is required' }, { status: 400 });
     }
 
-    const role = await getUserRoleStrict(uid);
+    const role = actor.admin ? 'admin' : await businessRole(uid);
     const isAdmin = role === 'admin' || role === 'sadmin';
 
     const { data: checkData, error: checkError } = await supabaseAdmin

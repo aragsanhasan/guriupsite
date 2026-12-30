@@ -1,51 +1,8 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase';
-import { adminAuth } from '@/app/lib/firebase-admin';
-
+import { actorFor, denied } from '@/app/api/actor';
+import { record, isAgent } from '@/app/api/ownership';
 export const dynamic = 'force-dynamic';
-
-// =========================================================
-// SECURITY HELPER 1: VERIFY FIREBASE TOKEN
-// =========================================================
-async function getVerifiedUid(request: Request): Promise<string | null> {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  
-  try {
-    const token = authHeader.split('Bearer ')[1];
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    return decodedToken.uid;
-  } catch (error) {
-    console.error("Token verification failed:", error);
-    return null;
-  }
-}
-
-// =========================================================
-// SECURITY HELPER 2: STRICT DATABASE ROLE CHECK
-// =========================================================
-async function verifyAdminOrReagent(uid: string): Promise<boolean> {
-  // 🛡️ TS NULL CHECK
-  if (!supabaseAdmin) {
-    console.error('CRITICAL: Admin client missing.');
-    return false;
-  }
-
-  // Safely check both ID naming conventions 
-  const { data: user, error } = await supabaseAdmin
-    .from('users')
-    .select('role')
-    .or(`id.eq.${uid},_id.eq.${uid}`) // Unified Schema
-    .maybeSingle(); // 🛡️ Prevent Crash
-    
-  if (error || !user) return false;
-  
-  return user.role === 'admin' || user.role === 'reagent';
-}
-
-// =========================================================
-// GET: FETCH TENANTS (Secured)
-// =========================================================
 export async function GET(request: Request) {
   try {
     // 🛡️ TS NULL CHECK
@@ -53,13 +10,10 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     }
 
-    const uid = await getVerifiedUid(request);
-    if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
-
-    const isAuthorized = await verifyAdminOrReagent(uid);
-    if (!isAuthorized) {
-      return NextResponse.json({ error: 'Forbidden: Requires admin or reagent role.' }, { status: 403 });
-    }
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
+    if (!actor.admin && !await isAgent(uid)) return denied();
 
     const { searchParams } = new URL(request.url);
     const agentId = searchParams.get('agentId');
@@ -71,9 +25,8 @@ export async function GET(request: Request) {
       .order('createdAt', { ascending: false });
     
     // Optional query filters
-    if (agentId) {
-      query = query.eq('agentId', agentId);
-    }
+    if (!actor.admin && agentId && agentId !== uid) return denied();
+    if (!actor.admin || agentId) query = query.eq('agentId', actor.admin ? agentId : uid);
     if (propertyId) {
       query = query.eq('propertyId', propertyId);
     }
@@ -98,15 +51,14 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     }
 
-    const uid = await getVerifiedUid(request);
-    if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
-
-    const isAuthorized = await verifyAdminOrReagent(uid);
-    if (!isAuthorized) {
-      return NextResponse.json({ error: 'Forbidden: Requires admin or reagent role.' }, { status: 403 });
-    }
-
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
+    if (!actor.admin && !await isAgent(uid)) return denied();
     const tenantData = await request.json();
+    if (!actor.admin && tenantData.agentId && tenantData.agentId !== uid) return denied();
+    tenantData.agentId = actor.admin ? tenantData.agentId || uid : uid;
+    if (tenantData.propertyId && (await record('property', tenantData.propertyId))?.agentId !== tenantData.agentId) return denied();
 
     const { data, error } = await supabaseAdmin
       .from('tenants')
@@ -137,13 +89,10 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     }
 
-    const uid = await getVerifiedUid(request);
-    if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
-
-    const isAuthorized = await verifyAdminOrReagent(uid);
-    if (!isAuthorized) {
-      return NextResponse.json({ error: 'Forbidden: Requires admin or reagent role.' }, { status: 403 });
-    }
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
+    if (!actor.admin && !await isAgent(uid)) return denied();
 
     const body = await request.json();
     const { id, _id, ...updateData } = body;
@@ -153,14 +102,17 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: 'Tenant ID is required for updating.' }, { status: 400 });
     }
 
-    const { data, error } = await supabaseAdmin
-      .from('tenants')
-      .update({ ...updateData, updatedAt: new Date().toISOString() })
-      .or(`id.eq.${targetId},_id.eq.${targetId}`)
-      .select()
-      .single();
-
+    const tenant = await record('tenants', targetId);
+    if (!tenant?._id || (!actor.admin && tenant.agentId !== uid)) return denied();
+    if (updateData.agentId !== undefined && updateData.agentId !== tenant.agentId) return denied();
+    delete updateData.agentId;
+    if (updateData.propertyId && (await record('property', updateData.propertyId))?.agentId !== tenant.agentId) return denied();
+    let change = supabaseAdmin.from('tenants').update({ ...updateData, updatedAt: new Date().toISOString() })
+      .eq('_id', tenant._id);
+    if (!actor.admin) change = change.eq('agentId', uid);
+    const { data, error } = await change.select().maybeSingle();
     if (error) throw error;
+    if (!data) return denied();
     
     return NextResponse.json({ success: true, tenant: data }, { status: 200 });
   } catch (error: any) {
@@ -179,13 +131,10 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     }
 
-    const uid = await getVerifiedUid(request);
-    if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
-
-    const isAuthorized = await verifyAdminOrReagent(uid);
-    if (!isAuthorized) {
-      return NextResponse.json({ error: 'Forbidden: Requires admin or reagent role.' }, { status: 403 });
-    }
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
+    if (!actor.admin && !await isAgent(uid)) return denied();
 
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
@@ -196,12 +145,13 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ error: 'Tenant ID is required for deletion.' }, { status: 400 });
     }
 
-    const { error } = await supabaseAdmin
-      .from('tenants')
-      .delete()
-      .or(`id.eq.${targetId},_id.eq.${targetId}`);
-
+    const tenant = await record('tenants', targetId);
+    if (!tenant?._id || (!actor.admin && tenant.agentId !== uid)) return denied();
+    let change = supabaseAdmin.from('tenants').delete().eq('_id', tenant._id);
+    if (!actor.admin) change = change.eq('agentId', uid);
+    const { data, error } = await change.select('_id').maybeSingle();
     if (error) throw error;
+    if (!data) return denied();
 
     return NextResponse.json({ success: true, message: 'Tenant successfully removed.' }, { status: 200 });
   } catch (error: any) {

@@ -2,31 +2,10 @@
 
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase';
-import { adminAuth } from '@/app/lib/firebase-admin';
+import { actorFor } from '@/app/api/actor';
+import { businessRole } from '@/app/api/ownership';
 
 export const dynamic = 'force-dynamic';
-
-async function getVerifiedUid(request: Request): Promise<string | null> {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  const token = authHeader.split('Bearer ')[1];
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    return decodedToken.uid;
-  } catch (e) {
-    return null;
-  }
-}
-
-async function getUserRoleStrict(uid: string): Promise<string | null> {
-  if (!supabaseAdmin) return null;
-  const { data: user } = await supabaseAdmin
-    .from('users')
-    .select('role')
-    .or(`id.eq.${uid},_id.eq.${uid}`)
-    .maybeSingle();
-  return user?.role || null;
-}
 
 async function verifyHotelOwnership(hotelId: string, uid: string, role: string | null): Promise<boolean> {
   if (role === 'admin') return true; 
@@ -119,10 +98,11 @@ export async function POST(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Admin client missing.' }, { status: 500 });
 
-    const uid = await getVerifiedUid(request);
+    const actor = await actorFor(request);
+    const uid = actor?.uid;
     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
 
-    const role = await getUserRoleStrict(uid);
+    const role = actor.admin ? 'admin' : await businessRole(uid);
     if (role !== 'admin' && role !== 'hoadmin') return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
 
     const payload = await request.json();
@@ -186,10 +166,11 @@ export async function PATCH(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Admin client missing.' }, { status: 500 });
 
-    const uid = await getVerifiedUid(request);
+    const actor = await actorFor(request);
+    const uid = actor?.uid;
     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
 
-    const role = await getUserRoleStrict(uid);
+    const role = actor.admin ? 'admin' : await businessRole(uid);
     if (role !== 'admin' && role !== 'hoadmin') return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
 
     const body = await request.json();
@@ -237,10 +218,11 @@ export async function DELETE(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Admin client missing.' }, { status: 500 });
 
-    const uid = await getVerifiedUid(request);
+    const actor = await actorFor(request);
+    const uid = actor?.uid;
     if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
 
-    const role = await getUserRoleStrict(uid);
+    const role = actor.admin ? 'admin' : await businessRole(uid);
     if (role !== 'admin' && role !== 'hoadmin') return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
 
     const { searchParams } = new URL(request.url);

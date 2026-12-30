@@ -246,12 +246,15 @@ function SignupContent() {
         }
       }
 
-      // Securely call API to write ONLY to Supabase
+      const user = auth.currentUser;
+      if (!user || user.uid !== firebaseUid) throw new Error('Sign in again to finish signup.');
       const response = await fetch('/api/signup', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + await user.getIdToken(true) },
         body: JSON.stringify({
-          ...formData,
+          email: formData.email, fullName: formData.fullName, phone: formData.phone,
+          businessName: formData.businessName, whatsappNumber: formData.whatsappNumber,
+          city: formData.city, specialty: formData.specialty, bio: formData.bio,
           role,
           photoUrl: finalProfileUrl,
           coverPhoto: finalCoverUrl,

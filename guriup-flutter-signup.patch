@@ -1,0 +1,42 @@
+diff --git a/lib/src/features/hotels/api_service.dart b/lib/src/features/hotels/api_service.dart
+--- a/lib/src/features/hotels/api_service.dart
++++ b/lib/src/features/hotels/api_service.dart
+@@ -472,24 +470,21 @@ class ApiService {
+ 
+   /// 🚀 Registers a new User or upgrades them to an Agent via Supabase
+   static Future<bool> registerUser(Map<String, dynamic> payload) async {
+-    try {
+-      // Calls your Next.js signup/setup route
+-      final response = await http.post(
+-        Uri.parse('$baseUrl/signup'), // Adjust this if your route is named /api/setup
+-        headers: {'Content-Type': 'application/json'},
+-        body: jsonEncode(payload),
+-      );
+-      
+-      if (response.statusCode == 200 || response.statusCode == 201) {
+-        return true;
+-      } else {
+-        debugPrint('API Error (registerUser): ${response.body}');
+-        return false;
+-      }
+-    } catch (e) {
+-      debugPrint('API Error (registerUser): $e');
+-      return false;
++    final user = FirebaseAuth.instance.currentUser;
++    if (user == null || user.uid != payload['firebaseUid']) {
++      throw StateError('Sign in again to finish signup.');
++    }
++    final token = await user.getIdToken(true);
++    if (token == null) throw StateError('Sign in again to finish signup.');
++    final response = await http.post(
++      Uri.parse('$baseUrl/signup'),
++      headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer $token'},
++      body: jsonEncode(payload),
++    );
++    if (response.statusCode != 200 && response.statusCode != 201) {
++      throw StateError('Registration could not be completed.');
+     }
++    return true;
+   }
+ 
+   /// 👤 Updates a User Profile in Supabase

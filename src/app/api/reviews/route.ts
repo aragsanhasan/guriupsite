@@ -1,22 +1,9 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase';
-import { adminAuth } from '@/app/lib/firebase-admin';
+import { actorFor, denied } from '@/app/api/actor';
 
 export const dynamic = 'force-dynamic';
 
-// --- HELPER: Verify Token ---
-async function verifyAuth(request: Request) {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  try {
-    const token = authHeader.split('Bearer ')[1];
-    return await adminAuth.verifyIdToken(token);
-  } catch (e) {
-    return null;
-  }
-}
-
-// GET: Fetch Reviews (Public)
 export async function GET(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
@@ -48,8 +35,8 @@ export async function POST(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
 
-    const decodedToken = await verifyAuth(request);
-    if (!decodedToken) return NextResponse.json({ error: 'Unauthorized. Must be logged in to post a review.' }, { status: 401 });
+    const decodedToken = await actorFor(request);
+    if (!decodedToken) return denied(401);
 
     const body = await request.json();
     const { targetId, targetType, hotelId, rating, comment } = body;
@@ -96,8 +83,9 @@ export async function DELETE(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     
-    const decodedToken = await verifyAuth(request);
-    if (!decodedToken) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
 
     const { searchParams } = new URL(request.url);
     const reviewId = searchParams.get('id');
@@ -105,16 +93,12 @@ export async function DELETE(request: Request) {
 
     if (!reviewId) return NextResponse.json({ error: 'Review ID required' }, { status: 400 });
 
-    const { data: user } = await supabaseAdmin.from('users').select('role, isAgent').or(`id.eq.${decodedToken.uid},_id.eq.${decodedToken.uid}`).single();
-    const isAuthorized = user?.role === 'admin' || user?.role === 'hoadmin' || user?.role === 'reagent' || user?.isAgent === true;
-
-    if (!isAuthorized) {
-      return NextResponse.json({ error: 'Forbidden. Moderation requires elevated privileges.' }, { status: 403 });
-    }
-
-    // 🛡️ FIX: Use _id instead of id since that's what the DB schema uses
-    const { error } = await supabaseAdmin.from(tableType).delete().eq('_id', reviewId);
+    if (tableType !== 'reviews' && tableType !== 'hotel_reviews') return denied(400);
+    let change = supabaseAdmin.from(tableType).delete().eq('_id', reviewId);
+    if (!actor.admin) change = change.eq('userId', uid);
+    const { data, error } = await change.select('_id').maybeSingle();
     if (error) throw error;
+    if (!data) return denied();
 
     return NextResponse.json({ success: true, message: 'Review deleted successfully.' });
   } catch (error: any) {

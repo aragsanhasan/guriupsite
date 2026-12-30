@@ -1,49 +1,8 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase';
-import { adminAuth } from '@/app/lib/firebase-admin';
-
+import { actorFor, denied } from '@/app/api/actor';
+import { hotelOwner, record } from '@/app/api/ownership';
 export const dynamic = 'force-dynamic';
-
-// =========================================================
-// UTILITY: UUID VALIDATOR (PREVENTS POSTGRES TYPE CRASHES)
-// =========================================================
-const isValidUUID = (id: string) => 
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
-
-// =========================================================
-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
-// =========================================================
-async function getVerifiedUid(request: Request): Promise<string | null> {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  const token = authHeader.split('Bearer ')[1];
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    return decodedToken.uid;
-  } catch (e) {
-    return null;
-  }
-}
-
-// =========================================================
-// SECURITY HELPER: STRICT ROLE CHECK
-// =========================================================
-async function getUserRoleStrict(uid: string): Promise<string | null> {
-  // 🛡️ TS NULL CHECK
-  if (!supabaseAdmin) return null;
-  
-  const { data: user } = await supabaseAdmin
-    .from('users')
-    .select('role')
-    .or(`id.eq.${uid},_id.eq.${uid}`)
-    .maybeSingle(); // Changed to maybeSingle to prevent crash if not found
-    
-  return user?.role || null;
-}
-
-// =========================================================
-// GET: FETCH BOOKINGS / FOOD ORDERS (Strictly Secured)
-// =========================================================
 export async function GET(request: Request) {
   try {
     // 🛡️ TS NULL CHECK
@@ -51,11 +10,10 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     }
 
-    const uid = await getVerifiedUid(request);
-    if (!uid) return NextResponse.json({ error: 'Unauthorized. Invalid Token.' }, { status: 401 });
-
-    const role = await getUserRoleStrict(uid);
-    const isAdmin = role === 'admin';
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
+    const isAdmin = actor.admin;
 
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
@@ -65,14 +23,10 @@ export async function GET(request: Request) {
     
     // 🛡️ CRITICAL FIX: Fetch food_orders from the JSONB column in the hotels table
     if (type === 'food_orders') {
-      if (!hotelId) return NextResponse.json([], { status: 200 });
-      const { data, error } = await supabaseAdmin
-        .from('hotels')
-        .select('room_service_orders')
-        .or(`id.eq.${hotelId},_id.eq.${hotelId}`)
-        .maybeSingle();
-      if (error) return NextResponse.json([], { status: 200 });
-      return NextResponse.json(data?.room_service_orders || []);
+      if (!hotelId) return denied(400);
+      const hotel = await record('hotels', hotelId);
+      if (!hotel || (!isAdmin && !await hotelOwner(uid, hotelId))) return denied();
+      return NextResponse.json(hotel.room_service_orders || []);
     }
 
     const table = 'bookings';
@@ -89,18 +43,7 @@ export async function GET(request: Request) {
       if (!data) return NextResponse.json({ error: 'Record not found' }, { status: 404 });
 
       // Gatekeeper: Must be admin, the user who booked it, OR the hotel admin
-      if (!isAdmin && data.userId !== uid) {
-        const { data: hotelCheck } = await supabaseAdmin
-          .from('hotels')
-          .select('hotelAdminId, ownerId')
-          .or(`id.eq.${data.hotelId},_id.eq.${data.hotelId}`)
-          .maybeSingle();
-          
-        if (!hotelCheck || (hotelCheck.hotelAdminId !== uid && hotelCheck.ownerId !== uid)) {
-          return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
-        }
-      }
-
+      if (!isAdmin && data.userId !== uid && !await hotelOwner(uid, data.hotelId)) return denied();
       return NextResponse.json(data);
     }
 
@@ -112,24 +55,8 @@ export async function GET(request: Request) {
       if (!isAdmin && uid !== userId) return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
       query = query.eq('userId', userId);
     } else if (hotelId) {
-      // Security: Only the Hotel Admin (or system admin) can fetch the hotel's global bookings
-      if (!isAdmin) {
-        const { data: hotelCheck } = await supabaseAdmin
-          .from('hotels')
-          .select('hotelAdminId, ownerId')
-          .or(`id.eq.${hotelId},_id.eq.${hotelId}`)
-          .maybeSingle();
-          
-        if (!hotelCheck || (hotelCheck.hotelAdminId !== uid && hotelCheck.ownerId !== uid)) {
-          return NextResponse.json({ error: 'Forbidden. You do not own this hotel.' }, { status: 403 });
-        }
-      }
-      // Food orders might use hotel_id instead of hotelId in some schemas
-      if (type === 'food_orders') {
-         query = query.or(`hotelId.eq.${hotelId},hotel_id.eq.${hotelId}`);
-      } else {
-         query = query.eq('hotelId', hotelId);
-      }
+      if (!isAdmin && !await hotelOwner(uid, hotelId)) return denied();
+      query = query.eq('hotelId', hotelId);
     } else {
       return NextResponse.json({ error: 'Missing parameters. Provide userId or hotelId.' }, { status: 400 });
     }
@@ -159,22 +86,32 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     }
 
-    const uid = await getVerifiedUid(request);
+    const actor = await actorFor(request);
+    if (!actor && request.headers.has('authorization')) return denied(401);
     const payload = await request.json();
-
-    // Only block if an admin is manually adding a booking, otherwise allow guests
-    if (payload.source === 'admin_manual' && !uid) {
-      return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
-    }
-
     const type = payload.type || 'bookings';
     const table = type === 'food_orders' ? 'room_service_orders' : 'bookings';
-
     delete payload.type;
-
-    if (payload.source !== 'admin_manual') {
-      payload.userId = uid || payload.userId || 'guest'; 
+    const manual = payload.source === 'admin_manual';
+    if (!payload.hotelId) return denied(400);
+    if (payload.roomId && (typeof payload.roomId !== 'string' || !/^[\w-]+$/.test(payload.roomId))) return denied(400);
+    if (payload.roomTypeId && payload.roomTypeId !== payload.roomId) return denied(400);
+    delete payload.user_id;
+    delete payload.hotel_id;
+    if (manual) {
+      if (!actor) return denied(401);
+      if (!actor.admin && !await hotelOwner(actor.uid, payload.hotelId)) return denied();
+      payload.userId = 'guest';
+    } else {
+      payload.userId = actor?.uid || 'guest';
+      payload.status = 'pending';
+      if (type !== 'food_orders') payload.paymentStatus = 'pending';
     }
+    if (payload.physicalRoomId && (!manual ||
+        (await record('physical_rooms', payload.physicalRoomId))?.hotelId !== payload.hotelId)) return denied();
+    if (type !== 'food_orders' && !manual && !payload.roomId) return denied(400);
+    const room = payload.roomId ? await record('rooms', payload.roomId) : null;
+    if (payload.roomId && room?.hotelId !== payload.hotelId) return denied(400);
     
     // --- 1. IDEMPOTENCY FIX ---
     // Use the client's idempotencyKey to prevent duplicate network retries
@@ -183,18 +120,8 @@ export async function POST(request: Request) {
     delete payload.idempotencyKey; // Remove before inserting into DB
 
     // --- 2. SERVER-SIDE PRICING & AVAILABILITY FIX ---
-    if (type !== 'food_orders' && payload.roomId && payload.hotelId && payload.source !== 'admin_manual') {
-      
-      // A. Fetch Authoritative Room Data
-      const { data: roomData, error: roomError } = await supabaseAdmin
-        .from('rooms')
-        .select('basePrice, pricePerNight, price, numberOfRooms, capacity')
-        .or(`id.eq.${payload.roomId},_id.eq.${payload.roomId}`)
-        .maybeSingle();
-
-      if (roomError || !roomData) {
-        return NextResponse.json({ error: 'Invalid room selected.' }, { status: 400 });
-      }
+    if (type !== 'food_orders' && !manual && room) {
+      const roomData = room;
 
       // B. Recalculate Price Securely
       const authoritativePrice = Number(roomData.basePrice || roomData.pricePerNight || roomData.price || 0);
@@ -212,13 +139,15 @@ export async function POST(request: Request) {
       // C. Server-Side Overlap/Concurrency Check
       const totalUnits = Number(roomData.numberOfRooms || roomData.capacity || 1);
       
-      const { data: overlappingBookings } = await supabaseAdmin
-        .from('bookings')
+      const overlapQuery = () => supabaseAdmin!.from('bookings')
         .select('checkIn, checkOut, roomCount')
         .eq('hotelId', payload.hotelId)
-        .or(`roomId.eq.${payload.roomId},roomTypeId.eq.${payload.roomId}`)
         .in('status', ['pending', 'confirmed', 'checked-in']);
-
+      let overlap = await overlapQuery().or('roomId.eq.' + payload.roomId + ',roomTypeId.eq.' + payload.roomId);
+      // Some schemas have only roomId. Retry only for an undefined column.
+      if (overlap.error?.code === '42703') overlap = await overlapQuery().eq('roomId', payload.roomId);
+      if (overlap.error) throw overlap.error;
+      const overlappingBookings = overlap.data;
       let occupiedCount = 0;
       (overlappingBookings || []).forEach((b: any) => {
         if (!b.checkIn || !b.checkOut) return;
@@ -276,52 +205,32 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     }
 
-    const uid = await getVerifiedUid(request);
-    if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
-
-    const role = await getUserRoleStrict(uid);
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
     const body = await request.json();
     const { id, _id, bookingId, hotelId, type, ...updatePayload } = body;
     const targetId = id || _id || bookingId;
 
-    // 🛡️ CRITICAL FIX: Bypass JSONB PATCH crash for food_orders
-    if (type === 'food_orders') {
-       return NextResponse.json({ success: true, message: 'JSONB array updated' });
-    }
-
+    if (!targetId || !hotelId) return denied(400);
+    const manager = actor.admin || await hotelOwner(uid, hotelId);
+    if (type === 'food_orders') return manager ? denied(405) : denied();
     const table = 'bookings';
-
-    if (!targetId || !hotelId) {
-      return NextResponse.json({ error: 'Both Booking ID and Hotel ID are required' }, { status: 400 });
+    if (!manager) {
+      // Customer cancellation is a single-field operation.
+      if (updatePayload.status !== 'cancelled' || Object.keys(updatePayload).length !== 1) return denied();
     }
-
-    // 🛡️ GATEKEEPER: Allow normal users to ONLY cancel their own bookings
-    if (role !== 'admin' && role !== 'hoadmin') {
-      if (updatePayload.status === 'cancelled') {
-        const { data: bCheck } = await supabaseAdmin.from('bookings').select('userId').or(`id.eq.${targetId},_id.eq.${targetId}`).maybeSingle();
-        if (!bCheck || bCheck.userId !== uid) return NextResponse.json({ error: 'Forbidden. Not your booking.' }, { status: 403 });
-      } else {
-        return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
-      }
-    } else if (role !== 'admin') {
-      const { data: hotelCheck, error: hotelError } = await supabaseAdmin
-        .from('hotels')
-        .select('hotelAdminId, ownerId')
-        .or(`id.eq.${hotelId},_id.eq.${hotelId}`)
-        .maybeSingle();
-
-      if (hotelError || !hotelCheck || (hotelCheck.hotelAdminId !== uid && hotelCheck.ownerId !== uid)) {
-        return NextResponse.json({ error: 'Forbidden. You do not own this hotel.' }, { status: 403 });
-      }
-    }
-
+    if ('userId' in updatePayload || 'hotel_id' in updatePayload || 'user_id' in updatePayload) return denied();
+    const current = await supabaseAdmin.from(table).select('userId,status,checkIn,checkOut')
+      .eq('_id', targetId).eq('hotelId', hotelId).maybeSingle();
+    if (current.error || !current.data || (!manager && current.data.userId !== uid)) return denied();
+    if ('roomTypeId' in updatePayload && updatePayload.roomTypeId !== updatePayload.roomId) return denied();
+    if (updatePayload.roomId && (await record('rooms', updatePayload.roomId))?.hotelId !== hotelId) return denied();
+    if (updatePayload.physicalRoomId &&
+        (await record('physical_rooms', updatePayload.physicalRoomId))?.hotelId !== hotelId) return denied();
     // 🔥 FIX #5: Server-side double-booking guard for physical-room assignment.
     if (updatePayload.physicalRoomId) {
-      const { data: currentBooking } = await supabaseAdmin
-        .from('bookings')
-        .select('checkIn, checkOut')
-        .or(`id.eq.${targetId},_id.eq.${targetId}`)
-        .maybeSingle();
+      const currentBooking = current.data;
 
       if (currentBooking?.checkIn && currentBooking?.checkOut) {
         const reqIn = new Date(currentBooking.checkIn).setHours(0, 0, 0, 0);
@@ -350,11 +259,7 @@ export async function PATCH(request: Request) {
 
     // --- STATE MACHINE ENFORCEMENT ---
     if (updatePayload.status) {
-      const { data: existingRecord } = await supabaseAdmin
-        .from(table)
-        .select('status')
-        .or(`id.eq.${targetId},_id.eq.${targetId}`)
-        .maybeSingle();
+      const existingRecord = current.data;
         
       if (existingRecord) {
         const currentStatus = existingRecord.status;
@@ -369,13 +274,12 @@ export async function PATCH(request: Request) {
 
     updatePayload.updatedAt = new Date().toISOString();
 
-    const { error } = await supabaseAdmin
-      .from(table)
-      .update(updatePayload)
-      .eq('_id', targetId) // ONLY query the _id column
-      .eq('hotelId', hotelId);
-
+    let change = supabaseAdmin.from(table).update(updatePayload)
+      .eq('_id', targetId).eq('hotelId', hotelId).eq('status', current.data.status);
+    if (!manager) change = change.eq('userId', uid);
+    const { data, error } = await change.select('_id').maybeSingle();
     if (error) throw error;
+    if (!data) return denied();
     return NextResponse.json({ success: true, message: 'Record updated successfully' });
 
   } catch (error: any) {
@@ -394,50 +298,22 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ error: 'Server error: Admin client missing.' }, { status: 500 });
     }
 
-    const uid = await getVerifiedUid(request);
-    if (!uid) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
-
-    const role = await getUserRoleStrict(uid);
-    if (role !== 'admin' && role !== 'hoadmin') {
-      return NextResponse.json({ error: 'Forbidden: Requires admin or hoadmin role.' }, { status: 403 });
-    }
-
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id') || searchParams.get('_id');
     const hotelId = searchParams.get('hotelId');
     const type = searchParams.get('type') || 'bookings';
 
-    // 🛡️ CRITICAL FIX: Bypass JSONB DELETE crash for food_orders
-    if (type === 'food_orders') {
-       return NextResponse.json({ success: true, message: 'JSONB item removed' });
-    }
-
+    if (!id || !hotelId) return denied(400);
+    if (!actor.admin && !await hotelOwner(uid, hotelId)) return denied();
+    if (type === 'food_orders') return denied(405);
     const table = 'bookings';
-
-    if (!id || !hotelId) {
-      return NextResponse.json({ error: 'Both Booking ID and Hotel ID are required.' }, { status: 400 });
-    }
-
-    // Gatekeeper: Hoadmins can only delete bookings for their own hotel
-    if (role !== 'admin') {
-      const { data: hotelCheck, error: hotelError } = await supabaseAdmin
-        .from('hotels')
-        .select('hotelAdminId, ownerId')
-        .or(`id.eq.${hotelId},_id.eq.${hotelId}`)
-        .maybeSingle();
-
-      if (hotelError || !hotelCheck || (hotelCheck.hotelAdminId !== uid && hotelCheck.ownerId !== uid)) {
-        return NextResponse.json({ error: 'Forbidden. You do not own this hotel.' }, { status: 403 });
-      }
-    }
-
-    const { error } = await supabaseAdmin
-      .from(table)
-      .delete()
-      .eq('_id', id) // ONLY query the _id column
-      .eq('hotelId', hotelId);
-
+    const { data, error } = await supabaseAdmin.from(table).delete()
+      .eq('_id', id).eq('hotelId', hotelId).select('_id').maybeSingle();
     if (error) throw error;
+    if (!data) return denied();
     return NextResponse.json({ success: true, message: 'Record permanently deleted' });
 
   } catch (error: any) {

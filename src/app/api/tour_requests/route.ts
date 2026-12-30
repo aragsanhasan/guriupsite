@@ -1,29 +1,20 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase';
-import { adminAuth } from '@/app/lib/firebase-admin';
-
+import { actorFor, denied } from '@/app/api/actor';
+import { record } from '@/app/api/ownership';
 export const dynamic = 'force-dynamic';
-
-async function verifyRequest(request: Request) {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  try {
-    const token = authHeader.split('Bearer ')[1];
-    return await adminAuth.verifyIdToken(token);
-  } catch (error) {
-    return null;
-  }
-}
-
-// POST: Create a new tour request securely
 export async function POST(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error' }, { status: 500 });
     
-    const decodedToken = await verifyRequest(request);
+    const decodedToken = await actorFor(request);
+    if (!decodedToken && request.headers.has('authorization')) return denied(401);
     const payload = await request.json();
     
-    const { propertyId, propertyName, agentId, userName, userPhone, date, time, idempotencyKey } = payload;
+    const { propertyId, propertyName, userName, userPhone, date, time, idempotencyKey } = payload;
+    const property = await record('property', propertyId);
+    if (!property?.agentId) return denied(400);
+    const agentId = property.agentId;
     
     if (!propertyId || !date || !time) {
       return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
@@ -67,33 +58,18 @@ export async function PATCH(request: Request) {
   try {
     if (!supabaseAdmin) return NextResponse.json({ error: 'Server error' }, { status: 500 });
 
-    const decodedToken = await verifyRequest(request);
-    if (!decodedToken) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const actor = await actorFor(request);
+    if (!actor) return denied(401);
+    const uid = actor.uid;
 
     const { id, status } = await request.json();
     if (!id || !status) return NextResponse.json({ error: 'Missing id or status' }, { status: 400 });
 
-    // Ensure the user updating it is the agent who owns the tour
-    const { data: tourCheck } = await supabaseAdmin
-      .from('tour_requests')
-      .select('agentId')
-      .eq('_id', id)
-      .maybeSingle();
-
-    // System Admins bypass this, otherwise check ownership
-    const { data: user } = await supabaseAdmin.from('users').select('role').eq('_id', decodedToken.uid).maybeSingle();
-    const isAdmin = user?.role === 'admin' || user?.role === 'sadmin';
-
-    if (!isAdmin && tourCheck?.agentId !== decodedToken.uid) {
-      return NextResponse.json({ error: 'Forbidden. Not your tour request.' }, { status: 403 });
-    }
-
-    const { error } = await supabaseAdmin
-      .from('tour_requests')
-      .update({ status })
-      .eq('_id', id);
-
+    let change = supabaseAdmin.from('tour_requests').update({ status }).eq('_id', id);
+    if (!actor.admin) change = change.eq('agentId', uid);
+    const { data, error } = await change.select().maybeSingle();
     if (error) throw error;
+    if (!data) return denied();
     return NextResponse.json({ success: true });
   } catch (error: any) {
     return NextResponse.json({ error: error.message }, { status: 500 });

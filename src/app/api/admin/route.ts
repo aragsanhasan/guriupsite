@@ -1,37 +1,12 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase'; // 🛡️ TUNNEL FIX
-import { adminAuth } from '../../lib/firebase-admin'; 
+import { actorFor } from '@/app/api/actor';
 
 export const dynamic = 'force-dynamic';
 
-// --- SECURITY: SUPER ADMIN SECURE TOKEN CHECK ---
+// Preserve the stricter superadministrator scope for global account management.
 async function checkSuperAdmin(request: Request) {
-  const authHeader = request.headers.get('Authorization');
-  
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return false;
-  }
-
-  const token = authHeader.split('Bearer ')[1];
-
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    const uid = decodedToken.uid;
-
-    if (!supabaseAdmin) return false;
-
-    // Check user role in Supabase 'users' table using Admin client
-    const { data: user } = await supabaseAdmin
-      .from('users')
-      .select('role')
-      .or(`id.eq.${uid},_id.eq.${uid}`) // Unified ID Check
-      .maybeSingle();
-    
-    return user?.role === 'sadmin'; 
-  } catch (e) {
-    console.error("Auth validation failed:", e);
-    return false;
-  }
+  return (await actorFor(request))?.superAdmin === true;
 }
 
 // --- GET: FETCH RESOURCES WITH ADVANCED SEARCH & FILTER ---

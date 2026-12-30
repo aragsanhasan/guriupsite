@@ -1,24 +1,9 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/app/lib/supabase'; // 🛡️ TUNNEL FIX
-import { adminAuth } from '@/app/lib/firebase-admin';
+import { actorFor } from '@/app/api/actor';
 import { format, subDays, parseISO } from 'date-fns';
 
 export const dynamic = 'force-dynamic';
-
-// =========================================================
-// SECURITY HELPER: VERIFY FIREBASE AUTH TOKEN
-// =========================================================
-async function getVerifiedUid(request: Request): Promise<string | null> {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  const token = authHeader.split('Bearer ')[1];
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    return decodedToken.uid;
-  } catch (e) {
-    return null;
-  }
-}
 
 export async function GET(request: Request) {
   if (!supabaseAdmin) {
@@ -26,14 +11,13 @@ export async function GET(request: Request) {
   }
 
   // 1. 🛡️ INTRUSION PREVENTION: Verify Token
-  const uid = await getVerifiedUid(request);
+  const actor = await actorFor(request);
+  const uid = actor?.uid;
   if (!uid) {
     return NextResponse.json({ error: 'Unauthorized. You must be logged in to view analytics.' }, { status: 401 });
   }
 
-  // Fetch the requester's role to allow system admins to view any dashboard
-  const { data: userRoleData } = await supabaseAdmin.from('users').select('role').or(`id.eq.${uid},_id.eq.${uid}`).maybeSingle();
-  const isAdmin = userRoleData?.role === 'admin' || userRoleData?.role === 'sadmin';
+  const isAdmin = actor.admin;
 
   const { searchParams } = new URL(request.url);
   const agentId = searchParams.get('agentId');

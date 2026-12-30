@@ -1,0 +1,452 @@
+diff --git a/src/app/admin/manage/ads/new/page.tsx b/src/app/admin/manage/ads/new/page.tsx
+index a66ac4f..db628c3 100644
+--- a/src/app/admin/manage/ads/new/page.tsx
++++ b/src/app/admin/manage/ads/new/page.tsx
+@@ -1,11 +1,11 @@
+ "use client";
+ 
+-import { useState, useEffect } from "react";
+-import { supabase } from "@/app/lib/supabase";
++import { useState } from "react";
++import { managementRequest, useManagement } from "../../useManagement";
+ import { Copy, Check, ExternalLink, AlertCircle, Megaphone, Link as LinkIcon, Target, Smartphone, Sparkles } from "lucide-react";
+ 
+ export default function NewAdPage() {
+-  const [campaigns, setCampaigns] = useState<any[]>([]);
++  const { data: campaigns, error: campaignError } = useManagement<{id: string | number; name: string}[]>("campaigns");
+   const [formData, setFormData] = useState({
+     name: "",
+     campaign_id: "",
+@@ -22,32 +22,8 @@ export default function NewAdPage() {
+   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+ 
+-  useEffect(() => {
+-    async function loadCampaigns() {
+-      const { data, error } = await supabase.from("campaigns").select("id, name");
+-      
+-      if (error) {
+-        console.error("Failed to load campaigns:", error);
+-        setErrorMsg("Could not load campaigns. Check your database connection.");
+-        return;
+-      }
+-
+-      if (data && data.length > 0) {
+-        setCampaigns(data);
+-        setFormData((prev) => ({ ...prev, campaign_id: data[0].id }));
+-      }
+-    }
+-    loadCampaigns();
+-  }, []);
+-
+-  const generateRandomCode = () => {
+-    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+-    let code = "";
+-    for (let i = 0; i < 6; i++) {
+-      code += chars.charAt(Math.floor(Math.random() * chars.length));
+-    }
+-    return code;
+-  };
++  const campaignId = formData.campaign_id || String(campaigns?.[0]?.id ?? "");
++  if (!campaigns) return <p className="p-8" role="status">{campaignError || "Loading campaigns…"}</p>;
+ 
+   const handleCreate = async (e: React.FormEvent) => {
+     e.preventDefault();
+@@ -56,40 +32,26 @@ export default function NewAdPage() {
+     setSuccessMsg(null);
+     setGeneratedLink(null);
+ 
+-    if (!formData.campaign_id) {
++    if (!campaignId) {
+       setErrorMsg("No campaign selected. Please ensure a campaign exists in the database.");
+       setLoading(false);
+       return;
+     }
+ 
+     try {
+-      const trackingCode = generateRandomCode();
+-      const origin = typeof window !== "undefined" ? window.location.origin : "https://go.mydomain.com";
+-
+-      const { data, error } = await supabase
+-        .from("ads")
+-        .insert({
+-          name: formData.name,
+-          campaign_id: formData.campaign_id,
+-          destination_url: formData.destination_url,
+-          platform: formData.platform,
+-          facebook_ad_id: formData.facebook_ad_id || null,
+-          tracking_code: trackingCode,
+-        })
+-        .select()
+-        .single();
+-
+-      if (error) throw error; 
+-
++      const { tracking_code: trackingCode } = await managementRequest<{tracking_code: string}>("ads", {
++        method: "POST",
++        body: JSON.stringify({ ...formData, campaign_id: campaignId }),
++      });
++      const origin = window.location.origin;
+       const trackingUrl = `${origin}/a/${trackingCode}`;
+       
+       setGeneratedCode(trackingCode);
+       setGeneratedLink(trackingUrl);
+       setSuccessMsg(`Successfully created tracking link for "${formData.name}"!`);
+       
+-    } catch (err: any) {
+-      console.error("FULL TERMINAL ERROR:", err);
+-      setErrorMsg(err.message || JSON.stringify(err) || "An unknown error occurred while creating the link.");
++    } catch (err) {
++      setErrorMsg(err instanceof Error ? err.message : "Could not create tracking link.");
+     } finally {
+       setLoading(false);
+     }
+@@ -154,7 +116,7 @@ export default function NewAdPage() {
+               <label className="text-sm font-semibold text-slate-700">Campaign</label>
+               <select
+                 className={inputStyles}
+-                value={formData.campaign_id}
++                value={campaignId}
+                 onChange={(e) => setFormData({ ...formData, campaign_id: e.target.value })}
+               >
+                 <option value="" disabled>Select a campaign...</option>
+diff --git a/src/app/admin/manage/ads/page.tsx b/src/app/admin/manage/ads/page.tsx
+index 7e0e879..c56585f 100644
+--- a/src/app/admin/manage/ads/page.tsx
++++ b/src/app/admin/manage/ads/page.tsx
+@@ -1,52 +1,16 @@
+ "use client";
+ 
+-import { useEffect, useState } from "react";
+-import { supabase } from "@/app/lib/supabase";
+-import { Copy, Check, Search } from "lucide-react";
++import { Search } from "lucide-react";
++import { useState } from "react";
++import { useManagement } from "../useManagement";
+ 
+ export default function AdsPerformancePage() {
+-  const [ads, setAds] = useState<any[]>([]);
+   const [searchTerm, setSearchTerm] = useState("");
+-
+-  const loadAdsData = async () => {
+-    // 1. Fetch ads
+-    const { data: adsList } = await supabase.from("ads").select("*").order("created_at", { ascending: false });
+-    if (!adsList) return;
+-
+-    // 2. Aggregate metrics for each ad
+-    const hydrated = await Promise.all(
+-      adsList.map(async (ad) => {
+-        const [{ count: visits }, { count: redirects }, { count: launches }, { count: signups }, { count: purchases }] =
+-          await Promise.all([
+-            supabase.from("visits").select("*", { count: "exact", head: true }).eq("ad_id", ad.id),
+-            supabase.from("redirects").select("*", { count: "exact", head: true }).eq("ad_id", ad.id),
+-            supabase.from("app_events").select("*", { count: "exact", head: true }).eq("ad_id", ad.id).eq("event_type", "first_launch"),
+-            supabase.from("app_events").select("*", { count: "exact", head: true }).eq("ad_id", ad.id).eq("event_type", "signup"),
+-            supabase.from("app_events").select("*", { count: "exact", head: true }).eq("ad_id", ad.id).eq("event_type", "purchase"),
+-          ]);
+-
+-        const v = visits || 0;
+-        const l = launches || 0;
+-        const cvr = v > 0 ? ((l / v) * 100).toFixed(1) + "%" : "0.0%";
+-
+-        return {
+-          ...ad,
+-          visits: v,
+-          redirects: redirects || 0,
+-          launches: l,
+-          signups: signups || 0,
+-          purchases: purchases || 0,
+-          cvr,
+-        };
+-      })
+-    );
+-
+-    setAds(hydrated);
+-  };
+-
+-  useEffect(() => {
+-    loadAdsData();
+-  }, []);
++  const { data: ads, error } = useManagement<{
++    id: string | number; name: string; tracking_code: string; visits: number;
++    redirects: number; launches: number; signups: number; purchases: number; cvr: string;
++  }[]>("ads");
++  if (!ads) return <p className="p-8" role="status">{error || "Loading ads…"}</p>;
+ 
+   const filteredAds = ads.filter((ad) => ad.name.toLowerCase().includes(searchTerm.toLowerCase()) || ad.tracking_code.includes(searchTerm.toUpperCase()));
+ 
+diff --git a/src/app/admin/manage/page.tsx b/src/app/admin/manage/page.tsx
+index 4829fc4..b1709d9 100644
+--- a/src/app/admin/manage/page.tsx
++++ b/src/app/admin/manage/page.tsx
+@@ -1,55 +1,15 @@
+ "use client";
+ 
+-import { useEffect, useState } from "react";
+-import { supabase } from "@/app/lib/supabase";
++import { useManagement } from "./useManagement";
+ import { Users, ExternalLink, Download, Play, UserPlus, ShoppingBag, ArrowRight } from "lucide-react";
+ import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from "recharts";
+ 
+ export default function OverviewPage() {
+-  const [metrics, setMetrics] = useState({
+-    visits: 0,
+-    redirects: 0,
+-    installs: 0,
+-    firstLaunches: 0,
+-    signups: 0,
+-    purchases: 0,
+-  });
+-
+-  const fetchMetrics = async () => {
+-    const [{ count: visits }, { count: redirects }, { count: installs }, { count: firstLaunches }, { count: signups }, { count: purchases }] =
+-      await Promise.all([
+-        supabase.from("visits").select("*", { count: "exact", head: true }),
+-        supabase.from("redirects").select("*", { count: "exact", head: true }),
+-        supabase.from("app_events").select("*", { count: "exact", head: true }).eq("event_type", "install"),
+-        supabase.from("app_events").select("*", { count: "exact", head: true }).eq("event_type", "first_launch"),
+-        supabase.from("app_events").select("*", { count: "exact", head: true }).eq("event_type", "signup"),
+-        supabase.from("app_events").select("*", { count: "exact", head: true }).eq("event_type", "purchase"),
+-      ]);
+-
+-    setMetrics({
+-      visits: visits || 0,
+-      redirects: redirects || 0,
+-      installs: installs || 0,
+-      firstLaunches: firstLaunches || 0,
+-      signups: signups || 0,
+-      purchases: purchases || 0,
+-    });
+-  };
+-
+-  useEffect(() => {
+-    fetchMetrics();
+-
+-    // Supabase Realtime Listener
+-    const channel = supabase
+-      .channel("metrics_realtime")
+-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "visits" }, () => fetchMetrics())
+-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "app_events" }, () => fetchMetrics())
+-      .subscribe();
+-
+-    return () => {
+-      supabase.removeChannel(channel);
+-    };
+-  }, []);
++  const { data: metrics, error } = useManagement<{
++    visits: number; redirects: number; installs: number;
++    firstLaunches: number; signups: number; purchases: number;
++  }>("overview");
++  if (!metrics) return <p className="p-8" role="status">{error || "Loading metrics…"}</p>;
+ 
+   const vToR = metrics.visits ? ((metrics.redirects / metrics.visits) * 100).toFixed(1) : "0.0";
+   const vToL = metrics.visits ? ((metrics.firstLaunches / metrics.visits) * 100).toFixed(1) : "0.0";
+@@ -68,7 +28,7 @@ export default function OverviewPage() {
+     <div className="p-8 space-y-8">
+       <div>
+         <h2 className="text-2xl font-bold tracking-tight text-slate-900">Attribution Funnel Overview</h2>
+-        <p className="text-sm text-slate-500">Live performance of all active tracking links across Facebook campaigns.</p>
++        <p className="text-sm text-slate-500">Campaign performance refreshes every 30 seconds.</p>
+       </div>
+ 
+       {/* Metric Cards */}
+diff --git a/src/app/admin/manage/useManagement.ts b/src/app/admin/manage/useManagement.ts
+new file mode 100644
+index 0000000..dc44eae
+--- /dev/null
++++ b/src/app/admin/manage/useManagement.ts
+@@ -0,0 +1,59 @@
++"use client";
++
++import { useEffect, useState } from "react";
++import { onAuthStateChanged } from "firebase/auth";
++import { auth } from "@/app/lib/firebase";
++
++type Resource = "overview" | "campaigns" | "ads";
++
++export async function managementRequest<T>(resource: Resource, init: RequestInit = {}): Promise<T> {
++  const user = auth.currentUser;
++  if (!user) throw Error("Sign in to continue.");
++  const token = await user.getIdToken();
++  const response = await fetch("/api/admin/manage/" + resource, {
++    ...init, cache: "no-store",
++    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
++  });
++  const result = await response.json();
++  if (!response.ok) throw Error(result.error || "Request failed.");
++  return result;
++}
++
++export function useManagement<T>(resource: Resource) {
++  const [data, setData] = useState<T | null>(null);
++  const [error, setError] = useState("");
++  useEffect(() => {
++    let controller: AbortController | undefined;
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    function stop() {
++      controller?.abort();
++      clearTimeout(timer);
++    }
++    const unsubscribe = onAuthStateChanged(auth, user => {
++      stop();
++      setData(null);
++      setError(user ? "" : "Sign in to continue.");
++      if (!user) return;
++      controller = new AbortController();
++      const { signal } = controller;
++      async function refresh() {
++        try {
++          const result = await managementRequest<T>(resource, { signal });
++          if (!signal.aborted) {
++            setData(result);
++            setError("");
++          }
++        } catch (err) {
++          if (!signal.aborted) {
++            setData(null);
++            setError(err instanceof Error ? err.message : "Request failed.");
++          }
++        }
++        if (!signal.aborted && resource !== "campaigns") timer = setTimeout(refresh, 30_000);
++      }
++      void refresh();
++    });
++    return () => { unsubscribe(); stop(); };
++  }, [resource]);
++  return { data, error };
++}
+diff --git a/src/app/api/admin/manage/guard.ts b/src/app/api/admin/manage/guard.ts
+new file mode 100644
+index 0000000..1fd6266
+--- /dev/null
++++ b/src/app/api/admin/manage/guard.ts
+@@ -0,0 +1,44 @@
++import { adminAuth } from "@/app/lib/firebase-admin";
++import { supabaseAdmin } from "@/app/lib/supabase";
++
++type Database = NonNullable<typeof supabaseAdmin>;
++
++export function reply(body: unknown, status = 200) {
++  return Response.json(body, { status, headers: { "Cache-Control": "private, no-store" } });
++}
++
++export function adminOnly(handler: (db: Database, request: Request) => Promise<Response>) {
++  return async (request: Request) => {
++    const token = request.headers.get("authorization")?.match(/^Bearer (\S+)$/i)?.[1];
++    if (!token) return reply({ error: "Sign in to continue." }, 401);
++
++    let uid: string;
++    try {
++      uid = (await adminAuth.verifyIdToken(token, true)).uid;
++    } catch {
++      return reply({ error: "Please sign in again." }, 401);
++    }
++
++    try {
++      // Read current Firebase Admin claims, never a client-editable profile or request role.
++      const { customClaims: claims, disabled } = await adminAuth.getUser(uid);
++      if (disabled || !(claims?.admin === true || claims?.role === "admin" || claims?.role === "sadmin")) {
++        return reply({ error: "Administrator access required." }, 403);
++      }
++      if (!supabaseAdmin) return reply({ error: "Reporting service unavailable." }, 503);
++      return await handler(supabaseAdmin, request);
++    } catch {
++      return reply({ error: "The request could not be completed." }, 500);
++    }
++  };
++}
++
++export async function count(db: Database, table: "app_events" | "visits" | "redirects",
++  event?: string, adId?: string | number) {
++  let query = db.from(table).select("*", { count: "exact", head: true });
++  if (adId !== undefined) query = query.eq("ad_id", adId);
++  if (event) query = query.eq("event_type", event);
++  const result = await query;
++  if (result.error || result.count == null) throw Error("Count unavailable");
++  return result.count;
++}
+diff --git a/src/app/api/admin/manage/ads/route.ts b/src/app/api/admin/manage/ads/route.ts
+new file mode 100644
+index 0000000..a939041
+--- /dev/null
++++ b/src/app/api/admin/manage/ads/route.ts
+@@ -0,0 +1,50 @@
++import { randomInt } from "node:crypto";
++import { adminOnly, count, reply } from "../guard";
++
++export const GET = adminOnly(async db => {
++  const { data, error } = await db.from("ads").select("id, name, tracking_code")
++    .order("created_at", { ascending: false });
++  if (error) throw error;
++  const rows = [];
++  // Bound concurrent count queries even when there are many campaigns.
++  for (let i = 0; i < data.length; i += 4) {
++    rows.push(...await Promise.all(data.slice(i, i + 4).map(async ad => {
++      const [visits, redirects, launches, signups, purchases] = await Promise.all([
++        count(db, "visits", undefined, ad.id), count(db, "redirects", undefined, ad.id),
++        count(db, "app_events", "first_launch", ad.id), count(db, "app_events", "signup", ad.id),
++        count(db, "app_events", "purchase", ad.id),
++      ]);
++      const cvr = (visits ? launches / visits * 100 : 0).toFixed(1) + "%";
++      return { ...ad, visits, redirects, launches, signups, purchases, cvr };
++    })));
++  }
++  return reply(rows);
++});
++
++export const POST = adminOnly(async (db, request) => {
++  const body = await request.json().catch(() => null);
++  const text = (v: unknown) => typeof v === "string" ? v.trim() : "";
++  const name = text(body?.name);
++  const campaignId = text(body?.campaign_id);
++  const destination = text(body?.destination_url);
++  const platform = text(body?.platform);
++  const facebookId = text(body?.facebook_ad_id);
++  if (!name || name.length > 255 || !campaignId || campaignId.length > 128 ||
++      !["all", "android", "ios", "web"].includes(platform) || facebookId.length > 128 ||
++      destination.length > 2048 || !URL.canParse(destination) ||
++      !["http:", "https:"].includes(new URL(destination).protocol)) {
++    return reply({ error: "Check the ad name, campaign, platform and destination URL." }, 400);
++  }
++  const campaign = await db.from("campaigns").select("id").eq("id", campaignId).maybeSingle();
++  if (campaign.error) throw campaign.error;
++  if (!campaign.data) return reply({ error: "Choose an existing campaign." }, 400);
++
++  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
++  const tracking_code = Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join("");
++  const { error } = await db.from("ads").insert({
++    name, campaign_id: campaign.data.id, destination_url: destination, platform,
++    facebook_ad_id: facebookId || null, tracking_code,
++  });
++  if (error) throw error;
++  return reply({ tracking_code }, 201);
++});
+diff --git a/src/app/api/admin/manage/campaigns/route.ts b/src/app/api/admin/manage/campaigns/route.ts
+new file mode 100644
+index 0000000..ac1875f
+--- /dev/null
++++ b/src/app/api/admin/manage/campaigns/route.ts
+@@ -0,0 +1,7 @@
++import { adminOnly, reply } from "../guard";
++
++export const GET = adminOnly(async db => {
++  const { data, error } = await db.from("campaigns").select("id, name");
++  if (error) throw error;
++  return reply(data);
++});
+diff --git a/src/app/api/admin/manage/overview/route.ts b/src/app/api/admin/manage/overview/route.ts
+new file mode 100644
+index 0000000..40f81ec
+--- /dev/null
++++ b/src/app/api/admin/manage/overview/route.ts
+@@ -0,0 +1,10 @@
++import { adminOnly, count, reply } from "../guard";
++
++export const GET = adminOnly(async db => {
++  const [visits, redirects, installs, firstLaunches, signups, purchases] = await Promise.all([
++    count(db, "visits"), count(db, "redirects"), count(db, "app_events", "install"),
++    count(db, "app_events", "first_launch"), count(db, "app_events", "signup"),
++    count(db, "app_events", "purchase"),
++  ]);
++  return reply({ visits, redirects, installs, firstLaunches, signups, purchases });
++});

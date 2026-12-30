@@ -12,12 +12,22 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Server error: Database connection failed.' }, { status: 500 });
     }
 
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    const role = body?.role;
+    if (role !== 'user' && role !== 'reagent' && role !== 'hoadmin') {
+      return NextResponse.json({ error: 'Invalid registration role.' }, { status: 400 });
+    }
+    const token = request.headers.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
+    const identity = token ? await adminAuth.verifyIdToken(token, true).catch(() => null) : null;
+    if (!identity) return NextResponse.json({ error: 'Sign in first.' }, { status: 401 });
+    if (identity.uid !== body.firebaseUid) {
+      return NextResponse.json({ error: 'Account mismatch.' }, { status: 403 });
+    }
+    const firebaseUid = identity.uid;
     const {
       fullName,
       email,
       phone,
-      role,
       businessName,
       whatsappNumber,
       city,
@@ -27,10 +37,9 @@ export async function POST(request: Request) {
       coverPhoto,
       slug,
       authMethod,
-      firebaseUid 
     } = body;
 
-    if (!email || !fullName || !phone || !role || !firebaseUid) {
+    if (![email, fullName, phone].every(v => typeof v === 'string' && v.trim())) {
       return NextResponse.json({ error: 'Missing required fields.' }, { status: 400 });
     }
 
@@ -42,32 +51,26 @@ export async function POST(request: Request) {
       formattedPhone = `+${formattedPhone}`;
     }
 
-    // 2. Store User Profile in Supabase 'users' table
-    const userData = {
-      _id: firebaseUid,
-      uid: firebaseUid,
-      authMethod: authMethod || 'email_password',
-      email: email.trim(),
-      emailVerified: true, 
-      name: fullName.trim(),
-      phone: formattedPhone,
-      photoUrl: photoUrl || '',
-      planTier: 'free',
-      role: role, 
-      slug: slug || '',
-      isBanned: false,
-      status: 'active',
-      createdAt: new Date().toISOString()
+    const profile = {
+      email: identity.email ?? email.trim(),
+      emailVerified: identity.email_verified === true,
+      name: fullName.trim(), phone: formattedPhone, photoUrl: photoUrl || '',
+      role, slug: slug || '',
     };
+    // Only initialize plan and moderation defaults on first registration.
+    const { error: insertError } = await supabaseAdmin.from('users').upsert({
+      ...profile, _id: firebaseUid, uid: firebaseUid, authMethod: authMethod || 'email_password',
+      planTier: 'free', isBanned: false, status: 'active', createdAt: new Date().toISOString(),
+    }, { onConflict: '_id', ignoreDuplicates: true });
+    if (insertError) throw insertError;
 
-    // ✅ CHANGED: Uses upsert to prevent crashes when upgrading an existing user to an agent
-    const { error: userError } = await supabaseAdmin.from('users').upsert([userData], { onConflict: '_id' });
-    
-    if (userError) {
-      console.error('Supabase User Insert Error:', userError);
-      // 🚨 REMOVED: Do not delete Firebase Auth user. This destroys existing accounts during upgrades.
-      return NextResponse.json({ error: `Supabase Error: ${userError.message}` }, { status: 500 });
-    } 
+    // Permit retries and upgrades from user, never reassignment of privileged accounts.
+    const saved = await supabaseAdmin.from('users').update(profile)
+      .eq('_id', firebaseUid).in('role', ['user', role]).select('_id').maybeSingle();
+    if (saved.error) throw saved.error;
+    if (!saved.data) {
+      return NextResponse.json({ error: 'Existing role cannot be changed here.' }, { status: 403 });
+    }
 
     // 3. If Role is Agent (reagent), Store in Supabase 'agents' table
     if (role === 'reagent') {
@@ -80,7 +83,7 @@ export async function POST(request: Request) {
         analytics: { clicks: 0, leads: 0, views: 0 },
         bio: bio?.trim() || '',
         coverPhoto: coverPhoto || '',
-        email: email.trim(),
+        email: profile.email,
         featured: false,
         isFeatured: false,
         joinDate: new Date().toISOString(),
@@ -98,12 +101,12 @@ export async function POST(request: Request) {
       };
 
       // ✅ CHANGED: Uses upsert to prevent duplicate key errors
-      const { error: agentError } = await supabaseAdmin.from('agents').upsert([agencyData], { onConflict: '_id' });
+      const { error: agentError } = await supabaseAdmin.from('agents').upsert([agencyData], { onConflict: '_id', ignoreDuplicates: true });
       
       if (agentError) {
         console.error('Supabase Agent Insert Error:', agentError);
         // 🚨 REMOVED: Do not delete the user from Firebase or Supabase. Just return the error so we can fix the database constraint.
-        return NextResponse.json({ error: `Supabase Agent Error: ${agentError.message}` }, { status: 500 });
+        return NextResponse.json({ error: 'Agent registration failed.' }, { status: 500 });
       }
     }
 
@@ -111,12 +114,15 @@ export async function POST(request: Request) {
     // Create a stub document in Firestore so your legacy Security Rules pass
     try {
       const db = admin.firestore();
-      await db.collection('users').doc(firebaseUid).set({
-        role: role,
-        email: email.trim(),
-        name: fullName.trim(),
-        isMigratedToSupabase: true,
-        createdAt: admin.firestore.FieldValue.serverTimestamp()
+      const ref = db.collection('users').doc(firebaseUid);
+      await db.runTransaction(async tx => {
+        const current = await tx.get(ref);
+        const prior = current.get('role');
+        if (prior != null && prior !== 'user' && prior !== role) return;
+        tx.set(ref, {
+          role, email: profile.email, name: profile.name, isMigratedToSupabase: true,
+          ...(!current.exists ? { createdAt: admin.firestore.FieldValue.serverTimestamp() } : {}),
+        }, { merge: true });
       });
     } catch (fsError) {
       console.warn('Non-critical: Failed to create Firestore user stub', fsError);
@@ -128,8 +134,8 @@ export async function POST(request: Request) {
       message: 'Account created and stored successfully in Supabase!' 
     }, { status: 201 });
 
-  } catch (error: any) {
+  } catch (error) {
     console.error('Signup API Route Error:', error);
-    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
+    return NextResponse.json({ error: 'Registration could not be completed.' }, { status: 500 });
   }
 }

@@ -1,55 +1,15 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { supabase } from "@/app/lib/supabase";
+import { useManagement } from "./useManagement";
 import { Users, ExternalLink, Download, Play, UserPlus, ShoppingBag, ArrowRight } from "lucide-react";
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from "recharts";
 
 export default function OverviewPage() {
-  const [metrics, setMetrics] = useState({
-    visits: 0,
-    redirects: 0,
-    installs: 0,
-    firstLaunches: 0,
-    signups: 0,
-    purchases: 0,
-  });
-
-  const fetchMetrics = async () => {
-    const [{ count: visits }, { count: redirects }, { count: installs }, { count: firstLaunches }, { count: signups }, { count: purchases }] =
-      await Promise.all([
-        supabase.from("visits").select("*", { count: "exact", head: true }),
-        supabase.from("redirects").select("*", { count: "exact", head: true }),
-        supabase.from("app_events").select("*", { count: "exact", head: true }).eq("event_type", "install"),
-        supabase.from("app_events").select("*", { count: "exact", head: true }).eq("event_type", "first_launch"),
-        supabase.from("app_events").select("*", { count: "exact", head: true }).eq("event_type", "signup"),
-        supabase.from("app_events").select("*", { count: "exact", head: true }).eq("event_type", "purchase"),
-      ]);
-
-    setMetrics({
-      visits: visits || 0,
-      redirects: redirects || 0,
-      installs: installs || 0,
-      firstLaunches: firstLaunches || 0,
-      signups: signups || 0,
-      purchases: purchases || 0,
-    });
-  };
-
-  useEffect(() => {
-    fetchMetrics();
-
-    // Supabase Realtime Listener
-    const channel = supabase
-      .channel("metrics_realtime")
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "visits" }, () => fetchMetrics())
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "app_events" }, () => fetchMetrics())
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, []);
+  const { data: metrics, error } = useManagement<{
+    visits: number; redirects: number; installs: number;
+    firstLaunches: number; signups: number; purchases: number;
+  }>("overview");
+  if (!metrics) return <p className="p-8" role="status">{error || "Loading metrics…"}</p>;
 
   const vToR = metrics.visits ? ((metrics.redirects / metrics.visits) * 100).toFixed(1) : "0.0";
   const vToL = metrics.visits ? ((metrics.firstLaunches / metrics.visits) * 100).toFixed(1) : "0.0";
@@ -68,7 +28,7 @@ export default function OverviewPage() {
     <div className="p-8 space-y-8">
       <div>
         <h2 className="text-2xl font-bold tracking-tight text-slate-900">Attribution Funnel Overview</h2>
-        <p className="text-sm text-slate-500">Live performance of all active tracking links across Facebook campaigns.</p>
+        <p className="text-sm text-slate-500">Campaign performance refreshes every 30 seconds.</p>
       </div>
 
       {/* Metric Cards */}
