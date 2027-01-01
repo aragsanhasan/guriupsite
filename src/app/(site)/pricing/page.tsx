@@ -1,5 +1,6 @@
 'use client';
 
+import WaafiCheckout from '@/components/WaafiCheckout';
 import React, { useState, useEffect } from 'react';
 import { 
   Check, Star, MessageCircle, Building2, Briefcase, 
@@ -61,6 +62,7 @@ const PLANS = {
 
 export default function PricingPage() {
   const { user } = useAuth(); // Optional: used to auto-fill details if logged in
+  const [checkout, setCheckout] = useState(false);
   const [activeTab, setActiveTab] = useState<'agent' | 'hotel'>('agent');
   const [showModal, setShowModal] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -180,14 +182,15 @@ export default function PricingPage() {
               </div>
 
               <button 
-                onClick={handleSubscribeClick}
+                onClick={() => setCheckout(true)}
                 className="w-full py-4 bg-amber-400 hover:bg-amber-500 text-amber-950 rounded-2xl font-black text-sm uppercase tracking-widest shadow-xl shadow-amber-400/20 transition-all flex items-center justify-center gap-2 group"
               >
                 Subscribe Now <ArrowRight size={18} className="group-hover:translate-x-1 transition-transform" />
               </button>
 
               <div className="mt-6 flex items-center justify-center gap-2 text-xs text-blue-200 font-bold">
-                <ShieldCheck size={14} /> Secured by Sifalo Pay
+                <button type="button" className="underline" onClick={handleSubscribeClick}>Request manual payment via WhatsApp</button>
+                {checkout && <WaafiCheckout plan={activeTab} onClose={() => setCheckout(false)} />}
               </div>
             </div>
           </div>

@@ -1062,7 +1062,7 @@ function ProLockOverlay({ featureName }: { featureName: string }) {
          <p className="text-slate-500 font-medium max-w-md mx-auto mb-8 relative z-10">
             Upgrade to the Premium Plan to unlock advanced analytics, guest history, staff management, and financial reporting.
          </p>
-         <button onClick={() => router.push('/subscription')} className="bg-amber-400 text-amber-950 px-10 py-4 rounded-2xl font-black text-lg shadow-xl shadow-amber-400/20 hover:bg-amber-500 hover:scale-105 transition-all relative z-10 flex items-center gap-2">
+         <button onClick={() => router.push('/subscription?plan=hotel')} className="bg-amber-400 text-amber-950 px-10 py-4 rounded-2xl font-black text-lg shadow-xl shadow-amber-400/20 hover:bg-amber-500 hover:scale-105 transition-all relative z-10 flex items-center gap-2">
             <Shield size={20} /> Upgrade to Pro
          </button>
       </div>

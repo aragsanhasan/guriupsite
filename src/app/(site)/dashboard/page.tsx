@@ -563,8 +563,7 @@ function DashboardContent() {
                         user={currentUser!} 
                         userData={userData}
                         onComplete={() => {
-                            setNeedsSetup(false);
-                            setActiveTab('overview');
+                            router.replace('/dashboard/agent');
                         }} 
                      />
                   </motion.div>
@@ -876,26 +875,17 @@ const AgentSetupForm = ({ user, userData, onComplete }: any) => {
          const safeSlug = formData.businessName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
 
          const agencyData = {
-            agencyName: formData.businessName,
-            agentVerified: false,
-            bio: formData.bio,
-            email: user.email,
-            name: formData.businessName,
-            phone: userData?.phoneNumber || "",
-            planTier: 'free',
-            profileImageUrl: finalUrl,
-            slug: safeSlug, 
-            specialties: [formData.specialty],
-            status: "active",
-            userid: user.uid,
-            city: formData.city,
-            ownerName: userData?.name || "Agent",
-            whatsappNumber: formData.whatsappNumber,
-            type: "reagent"
+            firebaseUid: user.uid, role: 'reagent', authMethod: user.providerData?.[0]?.providerId,
+            fullName: userData?.name || user.displayName || formData.businessName,
+            email: user.email || userData?.email,
+            phone: userData?.phone || userData?.phoneNumber || formData.whatsappNumber,
+            businessName: formData.businessName, bio: formData.bio, slug: safeSlug,
+            photoUrl: finalUrl, specialty: formData.specialty,
+            city: formData.city, whatsappNumber: formData.whatsappNumber,
          };
 
          const idToken = await user.getIdToken();
-         const res = await fetch('/api/agents', {
+         const res = await fetch('/api/signup', {
             method: 'POST',
             headers: {
                'Content-Type': 'application/json',

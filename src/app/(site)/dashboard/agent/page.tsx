@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, Suspense, useRef } from 'react';
+import WaafiCheckout from '@/components/WaafiCheckout';
 import Image from 'next/image';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { auth, db } from '../../../lib/firebase'; 
@@ -103,6 +104,8 @@ function DashboardContent() {
   const [properties, setProperties] = useState<Property[]>([]);
   const [tours, setTours] = useState<TourRequest[]>([]);
   const [chats, setChats] = useState<Chat[]>([]);
+  const [checkout, setCheckout] = useState(false);
+  const [failures, setFailures] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<TabType>(tabParam || 'overview');
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
@@ -118,14 +121,25 @@ function DashboardContent() {
   const isPro = ['pro', 'premium', 'agent_pro'].includes(profile?.planTier || 'free');
 
   useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, async (user) => {
-      if (!user) return router.push('/login');
-      
-      const idToken = await user.getIdToken();
-      
-      // 1. Fetch Profile Directly from Supabase
-      const { data: d } = await supabase.from('agents').select('*').eq('_id', user.uid).single();
-      if (d) {
+    let stopChat: (() => void) | undefined;
+    let generation = 0;
+    const unsubAuth = onAuthStateChanged(auth, user => {
+      const current = ++generation;
+      stopChat?.();
+      if (!user) return router.replace('/login');
+      setProfile(null);
+      setProperties([]);
+      setTours([]);
+      setChats([]);
+      setFailures([]);
+      setLoading(false);
+      const failed = (section: string) => {
+        if (current === generation) setFailures(prev => [...prev, section]);
+      };
+      const loadProfile = async () => {
+        const { data: d, error } = await supabase.from('agents').select('*').eq('_id', user.uid).abortSignal(AbortSignal.timeout(20000)).single();
+        if (current !== generation) return;
+        if (error || !d) return failed('profile');
         const loadedProfile = {
           uid: user.uid,
           name: d.name || d.ownerName || 'Agent',
@@ -143,30 +157,30 @@ function DashboardContent() {
         };
         setProfile(loadedProfile);
         setProfileForm(loadedProfile); // Initialize form with DB data
-      }
+      };
+      void loadProfile().catch(() => failed('profile'));
 
-      // 2. Fetch Properties from Supabase
-      const propRes = await fetch('/api/properties?agentId=' + user.uid);
-      if (propRes.ok) {
-         const { data } = await propRes.json();
-         setProperties(data || []);
-      }
+      const loadList = async (path: 'properties' | 'tours', token: string) => {
+        const res = await fetch('/api/' + path + '?agentId=' + encodeURIComponent(user.uid), {
+          headers: { Authorization: 'Bearer ' + token },
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!res.ok) throw new Error(path);
+        const body = await res.json();
+        const data = path === 'properties' ? body.properties : body.data;
+        if (!Array.isArray(data)) throw new Error(path);
+        return data;
+      };
+      void user.getIdToken().then(token => loadList('properties', token)).then(data => {
+        if (current === generation) setProperties(data);
+      }).catch(() => failed('properties'));
+      void user.getIdToken().then(token => loadList('tours', token)).then(data => {
+        if (current === generation) setTours(data.map(t => ({ ...t, id: t._id || t.id })));
+      }).catch(() => failed('tours'));
 
-      // 3. Fetch Tour Requests DIRECTLY from Supabase 'tour_requests' table
-      const { data: tourData } = await supabase
-        .from('tour_requests')
-        .select('*')
-        .eq('agentId', user.uid)
-        .order('timestamp', { ascending: false });
-        
-      if (tourData) {
-         // Map _id to id so the UI renders it correctly
-         setTours(tourData.map(t => ({ ...t, id: t._id || t.id })));
-      }
-
-      // FIX: Removed 'orderBy' to prevent Firestore Composite Index crash. Sorting is now done in memory.
       const qChats = query(collection(db, 'chats'), where('participants', 'array-contains', user.uid));
-      onSnapshot(qChats, (snap) => {
+      stopChat = onSnapshot(qChats, (snap) => {
+        if (current !== generation) return;
         const loadedChats = snap.docs.map(d => {
            const data = d.data();
            // Extract the ID of the client the agent is talking to
@@ -194,13 +208,9 @@ function DashboardContent() {
         });
 
         setChats(loadedChats as Chat[]);
-        setLoading(false);
-      }, (error) => {
-         console.error("Firestore Chat Error:", error);
-         setLoading(false);
-      });
+      }, () => failed('messages'));
     });
-    return () => unsubAuth();
+    return () => { generation++; stopChat?.(); unsubAuth(); };
   }, [router]);
 
   const updateTab = (tab: TabType) => {
@@ -272,14 +282,15 @@ function DashboardContent() {
   return (
     <div className="min-h-screen bg-[#F8FAFC] flex flex-col lg:flex-row text-slate-900 font-sans relative pt-16">
       
+      {checkout && <WaafiCheckout plan="agent" phone={profile?.phone} onClose={() => setCheckout(false)} />}
       <aside className="hidden lg:flex w-72 bg-white border-r border-slate-200 flex-col sticky top-0 h-screen z-30 shrink-0 shadow-[4px_0_24px_rgba(0,0,0,0.02)]">
         <div className="p-8 flex items-center gap-3 border-b border-slate-100">
           <div className="bg-[#0065eb] p-2.5 rounded-2xl shadow-lg shadow-blue-500/20 text-white"><Building size={24} /></div>
           <div>
             <h2 className="text-lg font-black tracking-tight leading-tight truncate w-40">{profile?.agencyName}</h2>
             <div className="mt-1.5">
-              {profile?.planTier === 'free' ? (
-                <span className="bg-slate-100 text-slate-500 text-[9px] font-black uppercase px-2 py-1 rounded-md tracking-widest border border-slate-200">Free Plan</span>
+              {!profile ? null : !isPro ? (
+                <button onClick={() => setCheckout(true)} className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-bold text-white">Upgrade</button>
               ) : (
                 <span className="bg-gradient-to-r from-purple-500 to-indigo-500 text-white text-[9px] font-black uppercase px-2 py-1 rounded-md tracking-widest shadow-sm">Pro Agent</span>
               )}
@@ -309,8 +320,8 @@ function DashboardContent() {
           <div className="bg-[#0065eb] p-2 rounded-xl text-white"><Building size={18} /></div>
           <div className="flex items-center gap-2">
              <span className="font-black text-lg truncate max-w-[200px]">{profile?.name || 'Agent'}</span>
-             {profile?.planTier === 'free' ? (
-                <span className="bg-slate-100 text-slate-500 text-[9px] font-black uppercase px-2 py-0.5 rounded-md">Free</span>
+             {!profile ? null : !isPro ? (
+                <button onClick={() => setCheckout(true)} className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-bold text-white">Upgrade</button>
              ) : (
                 <span className="bg-gradient-to-r from-purple-500 to-indigo-500 text-white text-[9px] font-black uppercase px-2 py-0.5 rounded-md">Pro</span>
              )}
@@ -323,6 +334,10 @@ function DashboardContent() {
       </div>
 
       <main className="flex-1 flex flex-col min-w-0 p-4 -mt-12 pb-48 md:p-8 md:-mt-12 lg:p-12 lg:-mt-16 lg:pb-48 transition-all duration-300">    
+        {!profile && !failures.includes('profile') && <p role="status" className="py-2 text-sm text-slate-500">Loading account...</p>}
+        {failures.length > 0 && <div role="alert" className="rounded-xl bg-amber-50 p-3 text-sm">
+          Could not load {failures.join(', ')}. <button className="underline" onClick={() => window.location.reload()}>Retry</button>
+        </div>}
         <AnimatePresence mode="wait">
           
           {/* --- TAB: OVERVIEW --- */}
@@ -419,23 +434,23 @@ function DashboardContent() {
           )}
 
           {/* --- TAB: PROPERTIES --- */}
-          {activeTab === 'properties' && (
+          {profile && activeTab === 'properties' && (
             <motion.div key="properties" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}}>
                <AgentPropertyManagement 
                   currentUserUid={profile?.uid || ''} 
                   userPlan={profile?.planTier || 'free'} 
-                  onUpgrade={() => updateTab('settings')}
+                  onUpgrade={() => setCheckout(true)}
                />
             </motion.div>
           )}
 
           {/* --- TAB: TENANTS --- */}
-          {activeTab === 'tenants' && (
+          {profile && activeTab === 'tenants' && (
             <motion.div key="tenants" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}}>
                <TenantManagement 
                   currentUserUid={profile?.uid || ''} 
                   userPlan={profile?.planTier || 'free'} 
-                  onUpgrade={() => updateTab('settings')}
+                  onUpgrade={() => setCheckout(true)}
                />
             </motion.div>
           )}
@@ -564,7 +579,7 @@ function DashboardContent() {
                                             <p className="text-[10px] font-bold text-amber-700/70">Upgrade to Pro to view full client contact details.</p>
                                           </div>
                                        </div>
-                                       <button onClick={() => { setSelectedTour(null); updateTab('settings'); }} className="px-4 py-2.5 bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-black uppercase tracking-widest rounded-xl transition-colors whitespace-nowrap shadow-md shadow-amber-500/20">Upgrade</button>
+                                       <button onClick={() => { setSelectedTour(null); setCheckout(true); }} className="px-4 py-2.5 bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-black uppercase tracking-widest rounded-xl transition-colors whitespace-nowrap shadow-md shadow-amber-500/20">Upgrade</button>
                                     </div>
                                  )}
                               </div>
@@ -651,7 +666,7 @@ function DashboardContent() {
 {/* --- TAB: ANALYTICS --- */}
           {activeTab === 'analytics' && (
              <motion.div key="analytics" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}}>
-                <AgentAnalytics isPro={isPro} initialAgentId={profile?.uid} />
+                <AgentAnalytics onUpgrade={() => setCheckout(true)} isPro={isPro} initialAgentId={profile?.uid} />
              </motion.div>
           )}
           {/* --- TAB: SETTINGS --- */}

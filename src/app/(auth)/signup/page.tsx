@@ -42,6 +42,9 @@ function SignupContent() {
   const searchParams = useSearchParams();
   
   const [role, setRole] = useState<Role>(null);
+  useEffect(() => {
+    if (role === 'reagent') router.prefetch('/dashboard/agent');
+  }, [role, router]);
   const [step, setStep] = useState<Step>(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -230,27 +233,22 @@ function SignupContent() {
     setError(null);
 
     try {
-      let finalProfileUrl = googlePhotoUrl || "";
-      let finalCoverUrl = "";
-
-      if (role === 'reagent') {
-        if (agentProfile.file) {
-          const sRef = ref(storage, `agent_profiles/${Date.now()}_${agentProfile.file.name}`);
-          await uploadBytes(sRef, agentProfile.file);
-          finalProfileUrl = await getDownloadURL(sRef);
-        }
-        if (agentCover.file) {
-          const sRef = ref(storage, `agent_covers/${Date.now()}_${agentCover.file.name}`);
-          await uploadBytes(sRef, agentCover.file);
-          finalCoverUrl = await getDownloadURL(sRef);
-        }
-      }
-
       const user = auth.currentUser;
       if (!user || user.uid !== firebaseUid) throw new Error('Sign in again to finish signup.');
+      const uploadPhoto = async (file: File | null, folder: string, fallback = '') => {
+        if (role !== 'reagent' || !file) return fallback;
+        const target = ref(storage, folder + '/' + Date.now() + '_' + file.name);
+        await uploadBytes(target, file);
+        return getDownloadURL(target);
+      };
+      const [finalProfileUrl, finalCoverUrl, token] = await Promise.all([
+        uploadPhoto(agentProfile.file, 'agent_profiles', googlePhotoUrl || ''),
+        uploadPhoto(agentCover.file, 'agent_covers'),
+        user.getIdToken(true),
+      ]);
       const response = await fetch('/api/signup', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + await user.getIdToken(true) },
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
         body: JSON.stringify({
           email: formData.email, fullName: formData.fullName, phone: formData.phone,
           businessName: formData.businessName, whatsappNumber: formData.whatsappNumber,
@@ -269,7 +267,7 @@ function SignupContent() {
 
       // Route to correct dashboard
       if (role === 'hoadmin') router.push('/dashboard/hotel');
-      else if (role === 'reagent') router.push('/dashboard/agent');
+      else if (role === 'reagent') router.replace('/dashboard/agent');
       else router.push('/dashboard');
 
     } catch (err: any) {

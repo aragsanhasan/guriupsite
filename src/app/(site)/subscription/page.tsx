@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import Link from 'next/link';
+import WaafiCheckout from '@/components/WaafiCheckout';
+import { plans as products } from '@/app/lib/waafi';
 import { useRouter } from 'next/navigation';
 import { 
   CheckCircle2, 
@@ -15,14 +16,19 @@ import {
 
 export default function SubscriptionPage() {
   const router = useRouter();
+  const [checkout, setCheckout] = useState(false);
   const [activeTab, setActiveTab] = useState<'agent' | 'hotel'>('agent');
+
+  React.useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('plan') === 'hotel') setActiveTab('hotel');
+  }, []);
 
   // --- PLAN DATA (Mirroring your Flutter App) ---
   const plans = {
     agent: {
       id: 'agent_premium',
       name: 'Real Estate Pro',
-      price: 20.00,
+      price: products.agent.cents / 100,
       period: '/ month',
       icon: Briefcase,
       color: 'from-[#1E3A8A] to-[#3B82F6]', // Dark Blue to Light Blue
@@ -44,7 +50,7 @@ export default function SubscriptionPage() {
     hotel: {
       id: 'hotel_premium',
       name: 'Hotel Business',
-      price: 25.00,
+      price: products.hotel.cents / 100,
       period: '/ month',
       icon: Building2,
       color: 'from-[#0f172a] to-[#334155]', // Slate/Black gradient for Hotels
@@ -132,13 +138,13 @@ export default function SubscriptionPage() {
               <span className="text-lg text-white/70 font-medium">{activePlan.period}</span>
             </div>
 
-            {/* Link routes to the exact PaymentPage with URL params */}
-            <Link 
-              href={`/payment?planId=${activePlan.id}&planName=${encodeURIComponent(activePlan.name)}&amount=${activePlan.price.toFixed(2)}`}
+            <button onClick={() => setCheckout(true)}
               className="inline-flex items-center justify-center w-full sm:w-auto px-10 py-4 bg-amber-400 hover:bg-amber-300 text-slate-900 rounded-full font-black text-lg transition-all hover:scale-105 shadow-[0_0_20px_rgba(251,191,36,0.4)] gap-2"
             >
               SUBSCRIBE NOW <ArrowRight size={20} />
-            </Link>
+            </button>
+            {checkout && <WaafiCheckout plan={activeTab} onClose={() => setCheckout(false)} />}
+            <a className="block mt-4 text-sm underline" href={`/payment?planId=${activePlan.id}`}>Other payment options</a>
           </div>
 
           {/* Features List */}

@@ -33,7 +33,7 @@ interface AnalyticsState {
   cityData: { name: string; value: number }[];
 }
 
-export default function AgentAnalytics({ initialAgentId, isPro = false }: { initialAgentId?: string, isPro?: boolean }) {
+export default function AgentAnalytics({ initialAgentId, isPro = false, onUpgrade }: { onUpgrade?: () => void, initialAgentId?: string, isPro?: boolean }) {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -343,7 +343,7 @@ export default function AgentAnalytics({ initialAgentId, isPro = false }: { init
             </div>
             <h3 className="text-2xl font-black text-slate-900 mb-2">Pro Analytics Locked</h3>
             <p className="text-sm text-slate-600 font-medium mb-6 max-w-sm text-center">Upgrade to unlock portfolio rankings, geographic market reach, and advanced conversion insights.</p>
-            <button className="px-6 py-3 bg-slate-900 text-white text-sm font-black rounded-xl shadow-lg hover:scale-105 transition-transform">
+            <button onClick={onUpgrade} className="px-6 py-3 bg-slate-900 text-white text-sm font-black rounded-xl shadow-lg hover:scale-105 transition-transform">
               Upgrade to Pro
             </button>
           </div>
