@@ -16,6 +16,7 @@ export async function businessRole(uid: string): Promise<string | null> {
   return role === 'reagent' || role === 'hoadmin' ? role : null;
 }
 
+// Broker and agency profile labels share the same real estate role.
 export async function isAgent(uid: string) {
   return await businessRole(uid) === 'reagent';
 }
