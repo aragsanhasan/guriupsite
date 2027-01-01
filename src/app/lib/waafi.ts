@@ -1,3 +1,4 @@
+// The payment backend checks these monthly USD amounts against its own plan prices.
 export const plans = {
   agent: { id: 'agent_premium', name: 'Real Estate Pro', cents: 1000, role: 'reagent' },
   hotel: { id: 'hotel_premium', name: 'Hotel Business', cents: 2000, role: 'hoadmin' },
